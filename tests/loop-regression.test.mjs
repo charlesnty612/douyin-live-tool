@@ -171,7 +171,7 @@ try {
     s.page.isClosed = () => true;
     await domain.startListener('talent', 'other', { source: 'control', scheduler: { interval: 20 } });
     const t = domain.tasks.get(domain.key('talent', 'other', 'listener'));
-    const guard = domain.obstacleGuardFor(s.page);
+    const guard = domain.obstacleGuardFor('talent', 'other', s.page);
     check('T5 obstacle polling started', guard.isPolling() === true);
     const tripped = await waitFor(() => t && t.isRunning() === false, 8000);
     check('T5 breaker stopped task', tripped === true, { failures: t && t.failures });

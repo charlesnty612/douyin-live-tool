@@ -122,7 +122,7 @@ try {
   // ===== ④ 遮挡轮询：有任务启动，无任务停止 =====
   {
     const s = domain.sessionOf('talent', 'default');
-    const guard = domain.obstacleGuards.get(s.page);
+    const guard = domain.obstacleGuards.get(domain.sessionKey('talent', 'default'));
     check('obstacle guard created for session page', Boolean(guard));
     check('obstacle polling stopped after task stop', guard && guard.isPolling() === false, guard && guard.isPolling());
     await post('/api/comment/start', { identity: 'talent', accountId: 'default',
@@ -135,7 +135,7 @@ try {
   // ===== ④ 商品讲解主场景：遮挡轮询必须跟着 popup 起停 =====
   {
     const s = domain.sessionOf('talent', 'default');
-    const guard = domain.obstacleGuards.get(s.page);
+    const guard = domain.obstacleGuards.get(domain.sessionKey('talent', 'default'));
     check('popup: guard exists before popup starts', Boolean(guard));
     const start = await post('/api/popup/start', {
       identity: 'talent', accountId: 'default',

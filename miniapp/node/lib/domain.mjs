@@ -94,9 +94,10 @@ export class DouyinDomain {
     this.authControllers = new Map(); // key: identity::accountId -> AbortController
     this.liveWatchers = new Map();    // key: identity::accountId -> LiveStatusWatcher（每会话一个）
     this.liveTransitions = new Map(); // 开播边沿去重表
+    this.autoStartConfigEpoch = 0; // autoStart 关→开的用户动作代次：主动求值去重用（P1-6）
     this.liveLastActions = new Map(); // 最近一次自动启停动作（供界面回放）
     this.pendingRedPacket = new Map();// token -> 预览快照（一次性、不可跨身份复用）
-    this.obstacleGuards = new Map();  // page -> 遮挡守卫（有任务时轮询）
+    this.obstacleGuards = new Map();  // sessionKey -> 遮挡守卫（有任务时轮询；页面替换定向重建）
     // 已停过的任务键：用来区分「本来就没在跑」与「刚刚已经停过」，
     // 两者都不能报成成功，但错误文案要能让用户判断该做什么。
     this.stoppedTaskKeys = new Set();
@@ -742,6 +743,7 @@ export class DouyinDomain {
     // 先停开播探测，再停任务——两者都持有页面句柄，页面关掉后再停会空转
     this.stopAllLiveWatchers();
     await this.stopAllTasks();
+    this.stopAllObstacles();
     try { this.ai?.stop?.(); } catch {}
     try { this.ai?.discardPending?.('disconnected'); } catch {}
     const targets = this.runtime.listSessions();
@@ -804,7 +806,7 @@ export class DouyinDomain {
     // 2) 停任务/探测/遮挡/AI，并作废该账号的红包快照
     await this.stopAllFor(identity, accountId);
     this.stopLiveWatcherKey(key);
-    this.stopAllObstacles();
+    this.stopObstacleFor(identity, accountId);
     if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === accountId) {
       try { this.ai.stop(); } catch {}
     }
@@ -863,6 +865,7 @@ export class DouyinDomain {
     // 2) 停一切任务/探测/遮挡/AI/评论分区/红包 token
     this.stopAllLiveWatchers();
     await this.stopAllTasks();
+    this.stopAllObstacles();
     try { this.ai?.stop?.(); } catch {}
     try { this.ai?.discardPending?.('purged-all'); } catch {}
     this.discardRedPackets('purged-all');
@@ -1443,9 +1446,16 @@ export class DouyinDomain {
     try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
     const act = this.assertActive(identity);
     if (!act.ok) return this.failResult(act.message);
-    const next = { ...this.liveConfigOf(identity, accountId), ...(patch || {}) };
+    const prev = this.liveConfigOf(identity, accountId);
+    const next = { ...prev, ...(patch || {}) };
     const saved = await this.saveConfig(identity, accountId, { autoStart: next });
     if (!isOk(saved)) return saved;
+    // autoStart 从关→开：递增用户动作代次；watcher 已锁存直播中则主动求值一次（P1-6）。
+    // 已开播后才启用时 watcher.confirmed 已锁存 true、边沿不再触发，必须在这里补一次编排。
+    if (prev.enabled !== true && next.enabled === true) {
+      this.autoStartConfigEpoch += 1;
+      await this.#evaluateAutoStartNow(identity, accountId);
+    }
     return ok(next);
   }
   async startLiveWatch(identity, accountId, patch) {
@@ -1490,8 +1500,31 @@ export class DouyinDomain {
     return ok({ watching: false, status: 'stopped' });
   }
 
-  // 开播/下播边沿 → 一次编排（去重后）
+  // 开播/下播边沿 → 一次编排（去重后）。真实边沿用会话键去重。
   async handleLiveEdge(key, live, meta) {
+    return this.#runAutoStart(key, live, meta, key);
+  }
+
+  // 启用 autoStart 时，若 watcher 已锁存直播中，按「用户动作代次」主动求值一次（P1-6）。
+  // 去重键带 configEpoch：同一次关→开内的重复调用被去重，用户再次关→开才放行——不清空去重表。
+  async #evaluateAutoStartNow(identity, accountId) {
+    const key = this.liveKeyOf(identity, accountId);
+    const w = this.liveWatchers.get(key);
+    if (!w) return null;
+    if (w.stateOf(key).confirmed !== true) return null; // 未确认在播 → 空操作
+    const cfg = this.liveConfigOf(identity, accountId);
+    if (!cfg.enabled) return null; // autoStart 关闭 → 空操作
+    const plans = planAutoStartActions(cfg, true);
+    if (!plans.length) return null;
+    // 幂等：目标任务都已在运行则不动，不消耗去重键
+    if (plans.every(p => this.tasks.get(this.key(identity, accountId, p.type))?.isRunning() === true)) return null;
+    const dedupKey = key + '::cfg' + this.autoStartConfigEpoch;
+    return this.#runAutoStart(key, true, { baseline: false }, dedupKey);
+  }
+
+  // 开播/下播编排的共用决策链：plan → claim → 起停 → 发一次动作事件。
+  // dedupKey 默认用会话键（真实边沿）；主动求值传带 configEpoch 的键，使同一用户动作只放行一次。
+  async #runAutoStart(key, live, meta, dedupKey) {
     const idx = key.indexOf('::');
     if (idx <= 0) return null;
     const identity = key.slice(0, idx);
@@ -1499,13 +1532,10 @@ export class DouyinDomain {
     if (!isKnownIdentity(identity)) return null;
     // 只编排活动身份：切换身份时旧身份的监听已被停掉，这里再兜一层
     if (this.activeIdentity() !== identity) return null;
-    // 先算「这次边沿要不要做点什么」，再消耗边沿：
-    // 旧顺序会把边沿吞掉——用户开播时才打开自动启停，之后一直直播中，就再也不会有边沿，
-    // 任务永远不会被自动启动（直到下一次真实上下播）。
     const cfg = this.liveConfigOf(identity, accountId);
     const plans = planAutoStartActions(cfg, live);
     if (!plans.length) return null;
-    if (!claimLiveTransition(this.liveTransitions, key, live)) return null;
+    if (!claimLiveTransition(this.liveTransitions, dedupKey || key, live)) return null;
 
     const failed = [];
     const savedCfg = this.state.configs[this.configKey(identity, accountId)] || {};
@@ -1706,9 +1736,16 @@ export class DouyinDomain {
 
   // ===== 弹窗遮挡守卫（讲解录制引导）=====
   // 只在「该会话有任务在跑」时轮询；无任务立即停，绝不在空闲页面乱点。
-  obstacleGuardFor(page) {
+  obstacleGuardFor(identity, accountId, page) {
     if (!page) return null;
-    let g = this.obstacleGuards.get(page);
+    const key = this.sessionKey(identity, accountId);
+    let g = this.obstacleGuards.get(key);
+    // 页面被替换（重连换页 / 授权换标签）：先停旧守卫再按新页重建，
+    // 绝不出现「旧守卫靠 getter 漂移 + 新建守卫」两个守卫同时点同一引导（P1-2）。
+    if (g && g.boundPage !== page) {
+      try { g.stop(); } catch {}
+      g = null;
+    }
     if (!g) {
       g = createObstacleGuard(page, [OBSTACLE_SELECTORS.RECORDING_GUIDE], {
         logger: {
@@ -1717,7 +1754,8 @@ export class DouyinDomain {
           warn: (m) => this.logger.warn?.(m),
         },
       });
-      this.obstacleGuards.set(page, g);
+      g.boundPage = page; // 守卫只轮询绑定那一刻的页；换页必须显式重建，不靠 getter 漂移
+      this.obstacleGuards.set(key, g);
     }
     return g;
   }
@@ -1726,10 +1764,19 @@ export class DouyinDomain {
     if (!s || !s.page) return;
     const prefix = this.sessionKey(identity, accountId) + ':';
     const running = [...this.tasks.entries()].some(([k, t]) => k.startsWith(prefix) && t.isRunning());
-    const g = this.obstacleGuardFor(s.page);
+    const g = this.obstacleGuardFor(identity, accountId, s.page);
     if (!g) return;
-    if (running) g.startPolling(() => this.sessionOf(identity, accountId)?.page || null);
+    // getter 固定返回守卫创建时绑定的那一页，不再漂移去读「会话当前页」
+    if (running) g.startPolling(() => g.boundPage || null);
     else g.stop();
+  }
+  // 定向停某账号的遮挡守卫并从表移除（账号移除/换页兜底）；整表清由 stopAllObstacles 负责
+  stopObstacleFor(identity, accountId) {
+    const key = this.sessionKey(identity, accountId);
+    const g = this.obstacleGuards.get(key);
+    if (!g) return;
+    try { g.stop(); } catch {}
+    this.obstacleGuards.delete(key);
   }
   stopAllObstacles() {
     for (const g of this.obstacleGuards.values()) { try { g.stop(); } catch {} }
