@@ -253,9 +253,14 @@ export async function isLive(page) {
 // 虚拟滚动定位商品（对齐 helper.ts getItemFromVirtualScroller）
 export async function findGoodsItem(page, finder, targetId, signal) {
   const SCROLL_TOLERANCE = 10, LOAD_WAIT_MS = 1000, MAX = 10;
+  // 候选选择器按顺序尝试：找不到元素时 page.$$ 返回空数组而不是抛错，
+  // 旧实现只在「抛错」时才回退第二个选择器，页面一改版就永远不会命中。
   const current = async () => {
-    const items = await page.$$(SELECTORS.GOODS_ITEM[0]).catch(async () => page.$$(SELECTORS.GOODS_ITEM[1]));
-    return items || [];
+    for (const sel of SELECTORS.GOODS_ITEM) {
+      const items = await page.$$(sel).catch(() => []);
+      if (items && items.length) return items;
+    }
+    return [];
   };
   const idOf = async (item) => {
     const input = await item.$(SELECTORS.GOODS_ID_INPUT);
@@ -266,11 +271,18 @@ export async function findGoodsItem(page, finder, targetId, signal) {
   let lastTop = NaN, retries = 0;
   while (retries < MAX) {
     if (signal?.aborted) return fail(Abort());
-    const items = await current();
+    let items = await current();
+    if (items.length === 0) {
+      // 虚拟列表首屏可能尚未渲染：短轮询 3×500ms 再判，而不是立刻说「找不到」
+      for (let i = 0; i < 3 && items.length === 0; i++) {
+        await sleep(500, signal);
+        items = await current();
+      }
+      if (items.length === 0) return fail(ElementNotFound(`id=${targetId} 的商品`));
+    }
     const hits = await Promise.all(items.map(async item => ({ item, id: await idOf(item) })));
     const found = hits.find(h => h.id === targetId);
     if (found) return ok(found.item);
-    if (items.length === 0) return fail(ElementNotFound(`id=${targetId} 的商品`));
     const first = hits[0], last = hits[hits.length - 1];
     if (first.id == null || last.id == null) return fail(ElementNotFound('商品序号'));
     const reversed = first.id > last.id;
@@ -286,15 +298,37 @@ export async function findGoodsItem(page, finder, targetId, signal) {
   return fail(MaxRetry('查找商品', MAX));
 }
 
+// 在商品卡片内按文案找操作按钮：
+// 2025.11 起操作区第一个 button 变成了「更多」，绝不能假定第一个就是「讲解」。
+// 先看操作区（div[class^="goodsAction"]）里的全部 button，再退回卡片全部 button。
+async function findActionButton(item, texts) {
+  const containers = [];
+  const action = await item.$(SELECTORS.GOODS_ACTION).catch(() => null);
+  if (action) containers.push(action);
+  containers.push(item);
+  for (const container of containers) {
+    let buttons = [];
+    try { buttons = await container.$$('button'); } catch { buttons = []; }
+    for (const b of buttons) {
+      const t = ((await b.textContent().catch(() => '')) || '').trim();
+      if (!t) continue;
+      if (texts.some(x => t === x || t.includes(x))) return b;
+    }
+  }
+  return null;
+}
+
 // 讲解按钮：已处于目标态绝不反点（对齐 helper.ts toggleButton）
 export async function togglePopup(page, item, signal) {
-  const btn = await item.$(SELECTORS.POPUP_BUTTON).catch(() => null);
+  const btn = await findActionButton(item, [TEXTS.POPUP, TEXTS.POPUP_CANCEL]);
   if (!btn) return fail(ElementNotFound('讲解按钮'));
   for (let i = 0; i <= 5; i++) {
     if (signal?.aborted) return fail(Abort());
     const text = ((await btn.textContent().catch(() => '')) || '').trim();
-    if (text !== TEXTS.POPUP && text !== TEXTS.POPUP_CANCEL) return fail(ContentMismatch(text, `${TEXTS.POPUP} 或 ${TEXTS.POPUP_CANCEL}`));
-    if (text === TEXTS.POPUP_CANCEL) return ok(true); // 已在讲解，绝不反点
+    const isCancel = text.includes(TEXTS.POPUP_CANCEL);
+    const isPopup = !isCancel && text.includes(TEXTS.POPUP);
+    if (!isCancel && !isPopup) return fail(ContentMismatch(text, `${TEXTS.POPUP} 或 ${TEXTS.POPUP_CANCEL}`));
+    if (isCancel) return ok(true); // 已在讲解，绝不反点
     const disabled = await btn.isDisabled().catch(() => true);
     if (disabled) return fail(ElementDisabled('讲解按钮'));
     const clicked = await guard(() => abortable(btn.dispatchEvent('click'), signal), '点击讲解按钮');
@@ -306,11 +340,12 @@ export async function togglePopup(page, item, signal) {
 
 // 取消讲解：先读文案，只有「讲解中」才点（对齐 core/popupCapability.ts closePopupCapability）
 export async function closePopup(page, item, signal) {
-  const btn = await item.$(SELECTORS.POPUP_BUTTON).catch(() => null);
+  const btn = await findActionButton(item, [TEXTS.POPUP_CANCEL]);
   if (!btn) return fail(ElementNotFound('取消讲解按钮'));
   const text = ((await btn.textContent().catch(() => '')) || '').trim();
-  if (text === TEXTS.POPUP) return ok(false); // 未讲解，不点
-  if (text !== TEXTS.POPUP_CANCEL) return fail(ContentMismatch(text, TEXTS.POPUP_CANCEL));
+  if (text.includes(TEXTS.POPUP_CANCEL)) { /* 正在讲解：可以取消 */ }
+  else if (text.includes(TEXTS.POPUP)) return ok(false); // 未讲解，不点
+  else return fail(ContentMismatch(text, TEXTS.POPUP_CANCEL));
   const disabled = await btn.isDisabled().catch(() => true);
   if (disabled) return fail(ElementDisabled('取消讲解按钮'));
   const clicked = await guard(() => abortable(btn.dispatchEvent('click'), signal), '点击取消讲解');
@@ -341,21 +376,36 @@ export async function fetchGoodsList(page) {
     items = read.value; if (items.length > 0) break;
   }
   if (items.length === 0) return fail(!container.value ? ElementNotFound('直播商品列表容器') : EmptyGoods());
-  const out = [], seen = new Set(); let skipped = 0;
+  // 只把「卡片里的序号」当 DOM 序号：正则取数字串，且必须落在安全整数范围内。
+  // 超长数字（19 位商品 ID 误填进序号位）绝不 Number() 后静默丢弃——
+  // 那会把「有商品但编号不是序号」说成「购物车为空」，用户完全看不出原因。
+  const out = [], seen = new Set(); let skipped = 0; const warnings = [];
   for (const item of items) {
     const input = await item.$(SELECTORS.GOODS_ID_INPUT);
     const v = input ? await input.inputValue().catch(() => '') : '';
-    const m = String(v).match(/\d+/);
-    if (!m) { skipped++; continue; }
-    const id = Number(m[0]);
-    if (!Number.isSafeInteger(id) || seen.has(String(id))) continue;
-    seen.add(String(id));
+    const digits = (String(v).match(/\d+/) || [])[0];
+    if (!digits) { skipped++; continue; }
+    const seq = Number(digits);
+    if (!Number.isSafeInteger(seq) || seq <= 0) {
+      skipped++;
+      warnings.push('商品编号 ' + digits + ' 超出序号范围（疑似商品 ID），已跳过该卡片');
+      continue;
+    }
+    if (seen.has(digits)) continue;
+    seen.add(digits);
     const nameEl = await item.$('[class*="title"], [class*="name"]').catch(() => null);
     const name = nameEl ? ((await nameEl.textContent().catch(() => '')) || '').trim() : '';
-    out.push(name ? { id, name } : { id });
+    // id 保留为序号（兼容既有调用方），seq 明确语义
+    out.push(name ? { id: seq, seq, name } : { id: seq, seq });
   }
-  if (out.length === 0) return fail(EmptyGoods());
-  return ok({ items: out, skipped });
+  if (out.length === 0) {
+    if (skipped > 0) {
+      return fail(new PlatformError('GoodsListUnreadableError',
+        `直播商品列表里 ${skipped} 个卡片编号都不是可识别的序号：${warnings[0] || '编号不可读'}`));
+    }
+    return fail(EmptyGoods());
+  }
+  return ok({ items: out, skipped, warnings });
 }
 
 // 发送评论（对齐 helper.ts comment + core/commentCapability.ts）

@@ -1106,7 +1106,7 @@ export class DouyinDomain {
     if (!act.ok) return this.failResult(act.message);
     const s = this.sessionOf(identity, accountId);
     if (!s) return this.failResult('请先连接/授权抖音账号');
-    if (!Array.isArray(ids) || ids.length === 0) return this.failResult('请提供要移出的商品 ID');
+    if (!Array.isArray(ids) || ids.length === 0) return this.failResult('请提供要移出的商品序号或商品 ID');
     // 仅由 Client 二次确认后显式调用一次；点击后一律回查车内商品
     const r = await this.deps.removeGoods(s.page, ids, { logger: this.logger });
     if (!isOk(r)) return this.failResult(r.error.message);

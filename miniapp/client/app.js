@@ -641,12 +641,21 @@
   };
 
   // ---- ⑤ 商品自动上车 ----
+  // 车内商品展示必须同时给出「序号」与「商品 ID」：
+  // 序号只用于界面/移出定位，商品 ID 才是回查与核对的身份（两者混用会移错商品）。
+  function shelfItemText(it) {
+    if (!it) return '';
+    const seq = Number.isInteger(it.seq) ? it.seq : null;
+    const pid = it.promotionId || it.id;
+    return (seq ? '#' + seq + ' ' : '') + String(pid) + (it.name ? ' · ' + it.name : '');
+  }
+  window.shelfItemText = shelfItemText;
   $('btn-shelf-available').onclick = async () => {
     if (!requireActiveIdentity('shelf-error', 'shelf-status')) return;
     setError('shelf-error', ''); setStatus('shelf-status', '读取可加商品…');
     const d = await api('/api/shelf/available', { identity: ident(), accountId: accountId() });
     if (!d.ok) { setError('shelf-error', d.error); setStatus('shelf-status', ''); return; }
-    renderList('shelf-list', d.data.items, it => `#${it.id} ${it.name || ''}`);
+    renderList('shelf-list', d.data.items, shelfItemText);
     setStatus('shelf-status', `可加商品 ${d.data.items.length} 个`);
   };
   $('btn-shelf-live').onclick = async () => {
@@ -654,8 +663,8 @@
     setError('shelf-error', ''); setStatus('shelf-status', '读取车内商品…');
     const d = await api('/api/shelf/live', { identity: ident(), accountId: accountId() });
     if (!d.ok) { setError('shelf-error', d.error); setStatus('shelf-status', ''); return; }
-    renderList('shelf-list', d.data.items, it => `#${it.id} ${it.name || ''}`);
-    setStatus('shelf-status', `车内商品 ${d.data.items.length} 个`);
+    renderList('shelf-list', d.data.items, shelfItemText);
+    setStatus('shelf-status', `车内商品 ${d.data.items.length} 个（列表同时给出序号与商品 ID）`);
   };
   $('btn-shelf-add').onclick = async () => {
     if (!requireActiveIdentity('shelf-error', 'shelf-status')) return;
@@ -710,10 +719,10 @@
   $('btn-shelf-remove').onclick = async () => {
     if (!requireActiveIdentity('shelf-error', 'shelf-status')) return;
     const ids = lines($('shelf-remove-ids').value);
-    if (!ids.length) { setError('shelf-error', '请填写要移出的车内数字商品 ID（可从「车内商品」列表复制）'); return; }
+    if (!ids.length) { setError('shelf-error', '请填写要移出的车内商品序号或商品 ID（可从「车内商品」列表复制）'); return; }
     const bad = ids.filter(id => !/^[0-9]+$/.test(id));
-    if (bad.length) { setError('shelf-error', `移出只接受车内数字商品 ID，以下不是数字：${bad.join('、')}`); return; }
-    if (!confirm(`将移出 ${ids.length} 个商品（ID：${ids.join('、')}），这会立即改变直播间购物车。确定继续？`)) return;
+    if (bad.length) { setError('shelf-error', `移出只接受数字：序号（如 1）或商品 ID（长数字），以下不是数字：${bad.join('、')}`); return; }
+    if (!confirm(`将移出 ${ids.length} 个商品（${ids.join('、')}）：短数字按车内序号定位，长数字按商品 ID 定位，都会先核对标题再点击。这会立即改变直播间购物车。确定继续？`)) return;
     setError('shelf-error', ''); setStatus('shelf-status', '提交移出…');
     const d = await api('/api/shelf/remove', { identity: ident(), accountId: accountId(), ids });
     if (!d.ok) { setError('shelf-error', d.error); setStatus('shelf-status', ''); return; }

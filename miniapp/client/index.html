@@ -195,7 +195,7 @@
 
       <section class="panel" id="panel-shelf" data-panel="shelf" role="tabpanel" aria-labelledby="tab-shelf" tabindex="0" hidden>
         <h1 class="page-title">自动上车</h1>
-        <p class="page-desc">加车走中控台页面内接口提交（不点 DOM），输入商品链接或款号，每行一个。移出会在商品卡片操作区点击「移出/下架」并按需确认，随后读取车内商品回查确认，只接受车内数字商品 ID。</p>
+        <p class="page-desc">加车走中控台页面内接口提交（不点 DOM），输入商品链接或款号，每行一个。移出会在商品卡片操作区点击「移出/下架」并按需确认，随后读取车内商品按商品 ID 回查。移出输入支持两种写法：车內序号（如 <code>1</code>，用于定位卡片）或商品 ID（长数字，如 <code>3700000000000001234</code>）。两种写法都会先核对卡片标题，绝不对错商品下手。</p>
 
         <div class="card">
           <h2 class="card-title">商品</h2>
@@ -220,11 +220,11 @@
 
         <div class="card card-danger">
           <h2 class="card-title">移出（立即改变购物车）</h2>
-          <label class="block">移出输入（仅车内数字商品 ID，可从上方「车内商品」列表复制，每行一个）
-            <textarea id="shelf-remove-ids" rows="2" placeholder="例如 123456，每行一个" aria-label="待移出商品 ID"></textarea>
+          <label class="block">移出输入（车內序号如 1，或商品 ID 长数字；可从上方「车内商品」列表复制，每行一个）
+            <textarea id="shelf-remove-ids" rows="2" placeholder="例如 1 或 3700000000000001234，每行一个" aria-label="待移出商品序号或 ID"></textarea>
           </label>
           <div class="row"><button id="btn-shelf-remove" class="btn-danger">移出（需确认）</button></div>
-          <p class="card-note">移出后会回查车内商品：回查失败时只报「待人工确认」，不会替你判定成功。</p>
+          <p class="card-note">短数字按车內序号定位、长数字按商品 ID 定位；定位后会核对卡片标题，不一致就停止。移出后按商品 ID 回查车内商品：回查失败时只报「待人工确认」，不会替你判定成功。</p>
         </div>
 
         <div id="shelf-report" class="report" aria-label="上车回执"></div>
