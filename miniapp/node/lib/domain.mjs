@@ -6,7 +6,10 @@
 import { ok, fail, isOk, isFail, errText, Abort, isAbort, isSendUnconfirmed } from './result.mjs';
 import { BrowserRuntime, platformSupportError, profileDirName } from './browser-runtime.mjs';
 import { Store } from './store.mjs';
-import { createIntervalTask, runWithRetry, buildQueue, selectNext, prepareMessages, renderMessage, nextIndex, FALLBACK_GAP_MS, RENDERED_MESSAGE_MAX } from './tasks.mjs';
+import { buildQueue, selectNext, prepareMessages, renderMessage, nextIndex, FALLBACK_GAP_MS, RENDERED_MESSAGE_MAX } from './tasks.mjs';
+import { createClock } from './ports/clock.mjs';
+import { createEvents } from './ports/events.mjs';
+import { createJobsRuntime } from './jobs-runtime.mjs';
 import * as douyinDom from './douyin-dom.mjs';
 import * as shelfMod from './shelf.mjs';
 import { AIReplyEngine } from './ai-reply.mjs';
@@ -30,24 +33,6 @@ const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: 
 // 几小时前的金额/份数可能早已变化，绝不能长期可复用。
 export const RED_PACKET_TOKEN_TTL_MS = 3 * 60 * 1000;
 export const RED_PACKET_TOKEN_MAX = 5;
-
-// 可中断等待：红包投放里的每个 1.5s 间隔都要能被「取消」打断，否则用户点取消后仍会继续点确定
-const abortableDelay = (ms, signal) => new Promise((resolve) => {
-  if (signal?.aborted) return resolve(fail(Abort()));
-  const timer = setTimeout(() => resolve(ok(true)), ms);
-  signal?.addEventListener?.('abort', () => { clearTimeout(timer); resolve(fail(Abort())); }, { once: true });
-});
-
-// 有界 Result：超时返回明确失败，而不是让「取消讲解」把停止流程拖住
-function withTimeoutResult(promise, ms, message) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(fail(new Error(message || '操作超时'))), ms);
-    Promise.resolve(promise).then(
-      (v) => { clearTimeout(timer); resolve(v); },
-      (e) => { clearTimeout(timer); resolve(fail(e)); },
-    );
-  });
-}
 
 export function defaultDeps() {
   return {
@@ -75,6 +60,10 @@ export class DouyinDomain {
   constructor({ dataDir, logger, emit, agent, deps }) {
     this.logger = logger || { info(){}, warn(){}, error(){} };
     this.emit = emit || (() => {});
+    // 长驻任务基座：计时与事件端口在此收口；默认真实时钟/宿主 emit，行为与搬迁前一致。
+    this.clock = createClock({});
+    this.events = createEvents({ emit: (event, payload) => this.emit(event, payload) });
+    this.jobs = createJobsRuntime({ clock: this.clock, events: this.events, logger: this.logger });
     this.agent = agent || null;
     this.deps = { ...defaultDeps(), ...(deps || {}) };
     // 平台判定可注入：真机用 process.platform，回归里注入 darwin 才能验证提示文案
@@ -922,7 +911,7 @@ export class DouyinDomain {
     // 互斥/时序统一交给 popup-schedule（代次 + 单飞锁），domain 不再各自维护副本
     const gate = createPopupGate();
     const withPageLock = (fn) => gate.withLock(fn);
-    const task = createIntervalTask({
+    const task = this.jobs.createIntervalTask({
       taskName: '商品讲解弹窗',
       logger: this.logger,
       // 「空档」必须真的进入调度间隔：旧实现让 gapMs 只影响「要不要取消」，
@@ -948,7 +937,7 @@ export class DouyinDomain {
         if (!gate.stillCurrent(epochAtStart, signal)) return ok(true); // 被点名抢占，本轮不启动
         index = sel.index;
         const item = sel.item;
-        const r = await runWithRetry(
+        const r = await this.jobs.runWithRetry(
           () => withPageLock(() => this.deps.performPopup(s.page, item.id, signal)),
           {
             signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
@@ -962,8 +951,7 @@ export class DouyinDomain {
         activeItem = item;
         this.emit('popup', { identity, accountId, goodsId: item.id, goodsName: item.name, index: index + 1, total: queue.length, round, phase: 'displaying' });
         if (item.displayMs > 0) {
-          const { sleep } = await import('./tasks.mjs');
-          try { await sleep(item.displayMs, signal); } catch { return fail(Abort()); }
+          try { await this.jobs.sleep(item.displayMs, signal); } catch { return fail(Abort()); }
           // 收尾前必须复查：点名/跳转已接手时，绝不 cancel 正在讲解的目标
           if (shouldCancelAfterDisplay({ epochAtStart, gate, signal, item })) {
             await withPageLock(async () => {
@@ -996,7 +984,7 @@ export class DouyinDomain {
         const target = activeItem;
         activeItem = null;
         if (!target) return;
-        const c = await withTimeoutResult(
+        const c = await this.jobs.withTimeoutResult(
           withPageLock(() => this.deps.cancelPopup(s.page, target.id, undefined)),
           5000,
           `取消讲解「${target.name || target.id}」超时`,
@@ -1014,7 +1002,7 @@ export class DouyinDomain {
       task.suspend();
       const controller = new AbortController();
       jumpControllers.add(controller); // 登记：stop 时一并中止（P2-1）
-      const timer = setTimeout(() => controller.abort(), 90000);
+      const timer = this.clock.setTimer(() => controller.abort(), 90000);
       try {
         const r = await withPageLock(() => performJump({
           queue, position, currentIndex: index, page: s.page, signal: controller.signal,
@@ -1032,7 +1020,7 @@ export class DouyinDomain {
         }
         return r;
       } finally {
-        clearTimeout(timer);
+        this.clock.clearTimer(timer);
         jumpControllers.delete(controller);
         jumpDepth -= 1;
         // 只有全部点名都结束、且本次代次未被更新的点名抢占时才恢复轮播（P2-1）：
@@ -1108,7 +1096,7 @@ export class DouyinDomain {
     // 执行仍按原始数组轮播，空白项会被当成一条真实话术去发（并触发重试/熔断）。
     const execConfig = { ...config, messages: prepared.value };
     let idx = -1;
-    const task = createIntervalTask({
+    const task = this.jobs.createIntervalTask({
       taskName: '自动发言', logger: this.logger, getConfig: () => execConfig,
       execute: async (signal) => {
         if (!execConfig.messages.length) return ok(true);
@@ -1120,7 +1108,7 @@ export class DouyinDomain {
           this.emit('warn', { message: `第 ${idx + 1} 条话术渲染后 ${content.length} 字，超过 ${RENDERED_MESSAGE_MAX} 字上限，已跳过` });
           return ok(true);
         }
-        const r = await runWithRetry(
+        const r = await this.jobs.runWithRetry(
           () => this.deps.postComment(s.page, content, { pinTop: msg.pinTop, signal }),
           {
             signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
@@ -1192,7 +1180,7 @@ export class DouyinDomain {
       for (const m of list) {
         // 条间节流：连续上百条会在几秒内触发平台风控，也给「停止」留出生效窗口
         if (sent > 0 && gap > 0) {
-          const waited = await abortableDelay(gap, signal);
+          const waited = await this.jobs.abortableDelay(gap, signal);
           if (!isOk(waited)) return this.failResult(`已发送 ${sent} 条后取消，剩余未发送`, 'BATCH_CANCELLED');
         }
         if (signal?.aborted) return this.failResult(`已发送 ${sent} 条后取消，剩余未发送`, 'BATCH_CANCELLED');
@@ -1238,18 +1226,14 @@ export class DouyinDomain {
         : () => { try { ret?.stop?.(); } catch {} };
     }
     this.stopFns.set(cleanupKey, stopFn);
-    const task = createIntervalTask({
+    const task = this.jobs.createIntervalTask({
       taskName: '评论监听', logger: this.logger, getConfig: () => config,
       execute: async (signal) => {
         // 监听器在 response 事件上工作；这里保持任务态并检查页面存活
         if (!s.page || s.page.isClosed()) return fail(new Error('监听页面已关闭'));
         // 保活等待必须可中断：否则停止监听要卡顿最多 3 秒，期间页面还在收评论。
-        await new Promise((resolve, reject) => {
-          if (signal?.aborted) return reject(new DOMException('已取消', 'AbortError'));
-          const onAbort = () => { clearTimeout(t); reject(new DOMException('已取消', 'AbortError')); };
-          const t = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, 3000);
-          signal?.addEventListener?.('abort', onAbort, { once: true });
-        });
+        // 与基座 sleep 同形（可中断 3s 等待），改由基座提供，行为不变。
+        await this.jobs.sleep(3000, signal);
         return ok(true);
       },
       onEvent: (e) => {
@@ -1613,7 +1597,7 @@ export class DouyinDomain {
     if (this.state.runtime.irreversible) {
       return this.failResult('上一次红包操作已发生不可逆动作（作废或投放），请先到中控台人工核查当前红包状态，再点「我已核查」清除标记');
     }
-    const r = await this.deps.previewRedPacket(s.page, { sleep: abortableDelay });
+    const r = await this.deps.previewRedPacket(s.page, { sleep: this.jobs.abortableDelay });
     if (!isOk(r)) return this.failResult(r.error.message);
     const preview = r.value || {};
     if (!isValidExpectation({ identity: preview.identity, amount: preview.amount, count: preview.count })) {
@@ -1668,7 +1652,7 @@ export class DouyinDomain {
     const res = await this.deps.sendRedPacket(s.page, {
       duration: String(duration || ''),
       expectation: pending.expectation,
-      sleep: abortableDelay,
+      sleep: this.jobs.abortableDelay,
       onIrreversible: () => {
         irreversible = true;
         // 不可逆事实必须立刻落盘：后续即使任务被取消也要留下"需要人工核查"

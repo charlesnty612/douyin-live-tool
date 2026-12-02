@@ -26,6 +26,12 @@ let totalPassed = 0;
 const failures = [];
 const crashed = [];
 
+// 结构判据门禁：并入 test-all，靠脚本卡而不是靠自觉（见 structure-check.mjs）。
+const sc = spawnSync(process.execPath, [path.join(HERE, 'structure-check.mjs')], { encoding: 'utf8' });
+process.stdout.write(sc.stdout || '');
+process.stderr.write(sc.stderr || '');
+const structureOk = sc.status === 0;
+
 for (const file of files) {
   const res = spawnSync(process.execPath, [path.join(TESTS, file)], { encoding: 'utf8' });
   const out = `${res.stdout || ''}${res.stderr || ''}`;
@@ -45,5 +51,5 @@ for (const file of files) {
   console.log(`${file.padEnd(30)} ${line}`);
 }
 
-console.log(`FILES ${files.length} TOTAL ${totalPassed} CRASH ${crashed.length} FAILSET ${failures.length}`);
-process.exit(crashed.length === 0 && failures.length === 0 ? 0 : 1);
+console.log(`FILES ${files.length} TOTAL ${totalPassed} CRASH ${crashed.length} FAILSET ${failures.length} STRUCTURE ${structureOk ? 'OK' : 'FAIL'}`);
+process.exit(crashed.length === 0 && failures.length === 0 && structureOk ? 0 : 1);
