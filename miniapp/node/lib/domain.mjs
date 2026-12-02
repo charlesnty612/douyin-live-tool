@@ -4,7 +4,7 @@
 // 任何路由、任务、停止、清除、AI 发送都不得据此反推身份——
 // 双身份可用同一个 accountId，反推必然串号。
 import { ok, fail, isOk, isFail, errText, Abort, isAbort, isSendUnconfirmed } from './result.mjs';
-import { BrowserRuntime, platformSupportError } from './browser-runtime.mjs';
+import { BrowserRuntime, platformSupportError, profileDirName } from './browser-runtime.mjs';
 import { Store } from './store.mjs';
 import { createIntervalTask, runWithRetry, buildQueue, selectNext, prepareMessages, renderMessage, nextIndex } from './tasks.mjs';
 import * as douyinDom from './douyin-dom.mjs';
@@ -81,15 +81,61 @@ export class DouyinDomain {
     this.liveLastActions = new Map(); // 最近一次自动启停动作（供界面回放）
     this.pendingRedPacket = new Map();// token -> 预览快照（一次性、不可跨身份复用）
     this.obstacleGuards = new Map();  // page -> 遮挡守卫（有任务时轮询）
+    // 已停过的任务键：用来区分「本来就没在跑」与「刚刚已经停过」，
+    // 两者都不能报成成功，但错误文案要能让用户判断该做什么。
+    this.stoppedTaskKeys = new Set();
     this.disposed = false;
   }
 
+  // 顶层与元素级形状校验：磁盘内容不可信（手改、截断、旧版本），
+  // 非法条目一律过滤，绝不让 null/数组/原始值流进业务逻辑导致 TypeError 或半截状态。
+  sanitizeState(raw) {
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const out = { ...src };
+    // accounts：对象 + 非空字符串 id；identity 只认已知身份（无身份的旧记录保留但不可路由）
+    const accounts = [];
+    const seen = new Set();
+    for (const a of Array.isArray(src.accounts) ? src.accounts : []) {
+      if (!a || typeof a !== 'object' || Array.isArray(a)) continue;
+      if (typeof a.id !== 'string' || a.id === '') continue;
+      const identity = isKnownIdentity(a.identity) ? a.identity : null;
+      const key = identity + '::' + a.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      accounts.push({ ...a, id: a.id, identity, platform: 'douyin', name: typeof a.name === 'string' ? a.name : '' });
+    }
+    out.accounts = accounts;
+    // configs：保留对象值；作用域键（ai 或 identity::account）之外的旧键交给 migrateConfigs 处理
+    const configs = {};
+    const rawConfigs = src.configs && typeof src.configs === 'object' && !Array.isArray(src.configs) ? src.configs : {};
+    for (const [k, v] of Object.entries(rawConfigs)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) configs[k] = v;
+    }
+    out.configs = configs;
+    // runtime：对象；tasks 只保留字符串状态
+    const runtime = src.runtime && typeof src.runtime === 'object' && !Array.isArray(src.runtime) ? { ...src.runtime } : {};
+    const tasks = {};
+    const rawTasks = runtime.tasks && typeof runtime.tasks === 'object' && !Array.isArray(runtime.tasks) ? runtime.tasks : {};
+    for (const [k, v] of Object.entries(rawTasks)) if (typeof v === 'string') tasks[k] = v;
+    runtime.tasks = tasks;
+    if (typeof runtime.connected !== 'boolean') runtime.connected = false;
+    if (typeof runtime.authorized !== 'boolean') runtime.authorized = false;
+    if (!isKnownIdentity(runtime.identity)) runtime.identity = null;
+    if (typeof runtime.accountId !== 'string' || runtime.accountId === '') runtime.accountId = null;
+    if (typeof runtime.accountName !== 'string') runtime.accountName = '';
+    if (runtime.lastError && typeof runtime.lastError !== 'string') runtime.lastError = String(runtime.lastError);
+    if (runtime.irreversible !== null && (typeof runtime.irreversible !== 'object' || Array.isArray(runtime.irreversible))) runtime.irreversible = null;
+    out.runtime = runtime;
+    // listenerState：recent 必须是对象数组（旧版本可能写成字符串/空值）
+    const ls = src.listenerState && typeof src.listenerState === 'object' && !Array.isArray(src.listenerState) ? { ...src.listenerState } : {};
+    ls.recent = (Array.isArray(ls.recent) ? ls.recent : []).filter(c => c && typeof c === 'object' && !Array.isArray(c)).slice(-50);
+    out.listenerState = ls;
+    return out;
+  }
+
   async init() {
-    this.state = await this.store.load();
-    this.state.accounts ||= [];
-    this.state.configs ||= {};
-    this.state.runtime ||= { connected: false, identity: null, accountId: null, accountName: '', lastError: null, tasks: {} };
-    this.state.runtime.tasks ||= {};
+    const loaded = await this.store.load();
+    this.state = this.sanitizeState(loaded.state);
     this.state.runtime.platform = this.platform;
     this.state.runtime.platformBlocked = platformSupportError(this.platform);
     this.migrateConfigs();
@@ -106,7 +152,21 @@ export class DouyinDomain {
       this.state.runtime.lastErrorHistory = this.state.runtime.lastError;
       this.state.runtime.lastError = null;
     }
-    await this.persist();
+    // 状态文件损坏：Store 已把原文件备份为 state.json.corrupt-<ts>，
+    // 这里把原因挂到历史提示，让界面能说清「重建了状态、原文件在哪」，而不是静默清空。
+    if (loaded.corrupt) {
+      const backupName = loaded.backup ? String(loaded.backup).split(/[\\/]/).pop() : '';
+      this.state.runtime.lastErrorHistory = '状态文件损坏，已备份并重建：' + (loaded.reason || '未知原因') +
+        (backupName ? '（备份：' + backupName + '）' : '（备份失败，请检查磁盘权限）');
+    }
+    // 落盘失败（例如磁盘只读）不能让 Mini App 起不来：状态仍可用，但必须在界面提示
+    try {
+      await this.persist();
+    } catch (e) {
+      this.state.runtime.lastErrorHistory = '状态写入失败（本次运行不会持久化）：' +
+        (e?.message || String(e)) + (this.state.runtime.lastErrorHistory ? '；' + this.state.runtime.lastErrorHistory : '');
+      this.logger.error('状态写入失败：' + (e?.message || String(e)));
+    }
     this.emit('state', this.snapshot());
   }
 
@@ -308,6 +368,15 @@ export class DouyinDomain {
     }
     return { ok: true };
   }
+  // 账号作用域守卫：同一身份下活动账号只有一个。
+  // 请求里的 accountId 与活动账号不一致时，停止/探测这类「安全刹车」必须先拦住——
+  // 否则用户以为停了自己在跑的账号，实际停在一条不存在的记录上（或反过来）。
+  accountScopeError(identity, accountId) {
+    if (this.activeIdentity() !== identity) return null; // 身份不符由 assertActive / 调用方负责
+    const cur = this.activeAccountId();
+    if (!cur || cur === accountId) return null;
+    return `当前活动账号是 ${cur}，请求里是 ${accountId}：请先切换/连接到该账号再操作`;
+  }
 
   // 清掉 runtime.tasks 里的状态键：账号被删除/断开后，界面上不该再残留它的任务
   clearTaskStates(prefix) {
@@ -320,7 +389,10 @@ export class DouyinDomain {
     return n;
   }
   setTaskState(identity, accountId, type, status, extra = {}) {
-    this.state.runtime.tasks[this.key(identity, accountId, type)] = status;
+    const k = this.key(identity, accountId, type);
+    this.state.runtime.tasks[k] = status;
+    if (status === 'running') this.stoppedTaskKeys.delete(k);
+    else if (status === 'stopped') this.stoppedTaskKeys.add(k);
     this.emit('task', { identity, accountId, type, status, ...extra });
   }
   failResult(message) { this.state.runtime.lastError = message; this.emit('error', { message }); return fail(new Error(message)); }
@@ -490,6 +562,9 @@ export class DouyinDomain {
 
   // 断开：停止全部任务并回收全部会话（这是显式的「全部断开」，不是身份作用域操作）
   async disconnect() {
+    // 先中止在途扫码授权：否则断开后授权仍会完成，并重新写回 authorized/账号记录
+    this.cancelAllAuth();
+    const authIdle = await this.waitAuthIdle();
     // 先停开播探测，再停任务——两者都持有页面句柄，页面关掉后再停会空转
     this.stopAllLiveWatchers();
     await this.stopAllTasks();
@@ -505,23 +580,67 @@ export class DouyinDomain {
     this.clearTaskStates('');
     await this.publish();
     this.emit('auth', { status: 'disconnected' });
-    return ok({ disconnected: targets.length });
+    return ok({ disconnected: targets.length, authIdle });
+  }
+
+  // 有界等待在途扫码授权退出（authorize 的 finally 会清 authControllers）
+  async waitAuthIdle(timeoutMs = 5000) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.authControllers.size > 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    return this.authControllers.size === 0;
+  }
+  // 清掉某账号在评论流里的记录：账号被清除后不该再把它的评论留在界面上
+  dropListenerPartition(identity, accountId) {
+    const ls = this.state.listenerState;
+    if (!ls) return;
+    if (ls.partitions && typeof ls.partitions === 'object') {
+      delete ls.partitions[this.sessionKey(identity, accountId)];
+    }
+    if (Array.isArray(ls.recent)) {
+      ls.recent = ls.recent.filter(c => !(c && c.identity === identity && c.accountId === accountId));
+    }
+  }
+  // 清空「最近一次会话」的运行态（会话没了就不该再声称已连接/已授权）
+  resetRuntimeAfterPurge() {
+    this.state.runtime.connected = false;
+    this.state.runtime.identity = null;
+    this.state.runtime.accountId = null;
+    this.state.runtime.accountName = '';
+    this.state.runtime.authorized = false;
   }
 
   // 清除：只作用于「本身份+本账号」——任务、监听、配置、账号记录、登录目录
+  // 顺序铁律：先删磁盘并回读确认，再改 state。删盘失败就保留账号记录并标 purgeFailed 供重试，
+  // 否则用户既看不到这条账号、也无法再对它点「清除」，登录态会永久留在磁盘上。
   async purgeAccount(identity, accountId) {
     try { requireIdentityDef(identity); }
     catch (e) { return this.failResult(e?.message || '身份无效'); }
     const key = this.sessionKey(identity, accountId);
+    // 1) 先中止该账号在途授权：授权完成后会重新写回账号与 profile
+    const auth = this.authControllers.get(key);
+    if (auth) {
+      try { auth.abort(); } catch {}
+      await this.waitAuthIdle();
+    }
+    // 2) 停任务/探测/遮挡/AI，并作废该账号的红包快照
     await this.stopAllFor(identity, accountId);
-    // 兜底：即使 stopAllFor 被改坏，清除也必须让该账号不再有任何轮询
     this.stopLiveWatcherKey(key);
     this.stopAllObstacles();
-    // AI 若绑定在该身份账号上，必须先停，避免清除后继续对外发送
     if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === accountId) {
       try { this.ai.stop(); } catch {}
     }
+    this.discardRedPacketsFor(identity, accountId, 'account-purged');
+    // 3) 先删磁盘并回读校验
     const r = await this.runtime.purgeAccount(key);
+    if (!isOk(r)) {
+      const acc = this.findAccount(identity, accountId);
+      if (acc) acc.purgeFailed = { at: Date.now(), message: r.error.message };
+      await this.publish();
+      return r;
+    }
+    // 4) 磁盘确认已删除后才改状态
     this.state.accounts = this.state.accounts.filter(a => !(a.id === accountId && a.identity === identity));
     delete this.state.configs[key];
     // 该账号的任务状态一并清掉：账号已删除，界面不该再显示它的任务
@@ -533,33 +652,56 @@ export class DouyinDomain {
       this.state.runtime.accountName = '';
       this.state.runtime.authorized = false;
     }
+    // 该账号的评论分区与红包 token 同步清掉（账号已不存在，界面不该再显示它的评论）
+    this.dropListenerPartition(identity, accountId);
     await this.publish();
     this.emit('auth', { identity, accountId, status: 'purged' });
-    return isOk(r) ? ok({ identity, accountId, purged: true }) : r;
+    return ok({ identity, accountId, purged: true });
   }
 
-  // 全部清除：必须由用户显式选择（scope=all），不因单身份清除而触发
+  // 全部清除：必须由用户显式选择（scope=all），不因单身份清除而触发。
+  // 关键：不遍历「当前打开的会话」，而是扫描 browser-profiles 下全部目录——
+  // 没打开会话的账号，磁盘登录态同样必须被删掉，否则就是假清除。
   async purgeAll() {
+    // 1) 中止全部在途授权并等它们退出（避免授权完成后再写回账号/profile）
+    this.cancelAllAuth();
+    const authIdle = await this.waitAuthIdle();
+    // 2) 停一切任务/探测/遮挡/AI/评论分区/红包 token
     this.stopAllLiveWatchers();
     await this.stopAllTasks();
     try { this.ai?.stop?.(); } catch {}
-    const sessions = this.runtime.listSessions();
-    let failed = 0;
-    for (const id of sessions) {
-      const r = await this.runtime.purgeAccount(id);
-      if (!isOk(r)) failed++;
+    try { this.ai?.discardPending?.('purged-all'); } catch {}
+    this.discardRedPackets('purged-all');
+    this.state.listenerState = { recent: [] };
+    // 3) 扫盘删除全部 profile 并逐个回读
+    const r = await this.runtime.purgeAllProfiles();
+    const failedDirs = isOk(r) ? [] : (r.error?.failed || []).map(f => f.dir);
+    if (!isOk(r)) {
+      // 只保留「目录确实没删掉」的账号记录，其余确实已清；
+      // 保留的记录带 purgeFailed，用户可重试清除，不会出现「账号没了但磁盘还在」。
+      const kept = this.state.accounts.filter(acc => acc.identity && failedDirs.includes(profileDirName(this.sessionKey(acc.identity, acc.id))));
+      const keptKeys = new Set(kept.map(acc => this.configKey(acc.identity, acc.id)));
+      this.state.accounts = kept.map(acc => ({ ...acc, purgeFailed: { at: Date.now(), message: '登录目录删除失败，可重试清除' } }));
+      for (const k of Object.keys(this.state.configs)) {
+        if (k === 'ai' || keptKeys.has(k)) continue;
+        delete this.state.configs[k];
+      }
+      this.clearTaskStates('');
+      this.resetRuntimeAfterPurge();
+      await this.publish();
+      this.emit('auth', { status: 'purged-all', failed: failedDirs.length });
+      return fail(Object.assign(
+        new Error(`有 ${failedDirs.length} 个账号登录目录未能删除（被占用或权限不足），已保留这些账号记录供重试；其余已清除`),
+        { code: 'PURGE_FAILED', failed: failedDirs },
+      ));
     }
     this.state.accounts = [];
     this.clearTaskStates('');
     this.state.configs = this.state.configs.ai ? { ai: this.state.configs.ai } : {};
-    this.state.runtime.connected = false;
-    this.state.runtime.identity = null;
-    this.state.runtime.accountId = null;
-    this.state.runtime.accountName = '';
-    this.state.runtime.authorized = false;
+    this.resetRuntimeAfterPurge();
     await this.publish();
     this.emit('auth', { status: 'purged-all' });
-    return ok({ sessions: sessions.length, failed });
+    return ok({ removedDirs: isOk(r) ? r.value.removed : 0, authIdle });
   }
 
   // ===== 商品讲解弹窗（与自动弹窗同一功能） =====
@@ -996,17 +1138,28 @@ export class DouyinDomain {
     return ok({ watching: true, config: this.liveConfigOf(identity, accountId) });
   }
   async stopLiveWatch(identity, accountId) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const scope = this.accountScopeError(identity, accountId);
+    if (scope) return fail(Object.assign(new Error(scope), { code: 'ACCOUNT_MISMATCH' }));
     const key = this.liveKeyOf(identity, accountId);
     const w = this.liveWatchers.get(key);
-    if (w) w.stop(key);
+    const wasWatching = Boolean(w && w.stateOf(key).watching);
+    if (w) { try { w.stop(key); } catch {} }
     this.liveWatchers.delete(key);
     // 停止探测同时清掉去重值：再次开启后的首个同状态边沿应被当作全新转换
     clearLiveTransition(this.liveTransitions, key);
+    this.liveLastActions.delete(key);
     if (this.state.runtime.live) delete this.state.runtime.live[key];
     await this.publish();
     this.emit('live', { identity, accountId, watching: false });
-    return ok({ watching: false });
+    if (!wasWatching) {
+      // 没在探测就不是「已停止」：如实报未命中，前端显示为失败而不是绿色成功
+      return fail(Object.assign(new Error('当前没有运行中的开播探测'), { code: 'LIVE_WATCH_NOT_FOUND' }));
+    }
+    return ok({ watching: false, status: 'stopped' });
   }
+
   // 开播/下播边沿 → 一次编排（去重后）
   async handleLiveEdge(key, live, meta) {
     const idx = key.indexOf('::');
@@ -1039,7 +1192,10 @@ export class DouyinDomain {
           }
           if (!isOk(r)) failed.push(label);
         } else {
-          await this.stopTask(identity, accountId, plan.type);
+          // 下播编排：任务本来就没在跑不算失败（否则每次下播都报「部分失败」）
+          const stopped = await this.stopTask(identity, accountId, plan.type);
+          const benign = stopped.error?.code === 'TASK_NOT_FOUND' || stopped.error?.code === 'TASK_ALREADY_STOPPED';
+          if (!isOk(stopped) && !benign) failed.push(label);
         }
       } catch (e) {
         failed.push(label);
@@ -1157,6 +1313,15 @@ export class DouyinDomain {
     await this.publish();
     return ok({ cleared: true, owner: owner || identity });
   }
+  // 按账号作废红包预览 token：清除/换账号只影响该账号，不牵连另一身份
+  discardRedPacketsFor(identity, accountId, reason) {
+    let n = 0;
+    for (const [token, item] of [...this.pendingRedPacket]) {
+      if (item.identity === identity && item.accountId === accountId) { this.pendingRedPacket.delete(token); n++; }
+    }
+    if (n) this.emit('red-packet', { discarded: n, reason: reason || 'discarded' });
+    return n;
+  }
   discardRedPackets(reason) {
     const n = this.pendingRedPacket.size;
     this.pendingRedPacket.clear();
@@ -1198,24 +1363,56 @@ export class DouyinDomain {
 
   // ===== 通用停止 / 清理 =====
   // 停止必须显式给身份：缺身份一律拒绝，绝不按 accountId 猜归属
+  // 返回值是真实结果（对齐 TaskStopResult）：stopped / already-stopped / not-found / stop-failed。
+  // 「未命中」绝不能返回成功——那会让用户以为安全刹车生效了，任务却还在别的账号上跑。
   async stopTask(identity, accountId, type) {
     try { requireIdentityDef(identity); }
     catch (e) { return this.failResult(e?.message || '身份无效'); }
     const KNOWN_TASK_TYPES = ['popup', 'comment', 'listener'];
     if (!type) return this.failResult('请指定要停止的任务类型');
     if (!KNOWN_TASK_TYPES.includes(type)) return this.failResult(`未知的任务类型：${String(type)}（只支持 popup / comment / listener）`);
+    const scope = this.accountScopeError(identity, accountId);
+    if (scope) return fail(Object.assign(new Error(scope), { code: 'ACCOUNT_MISMATCH' }));
+    const label = TASK_LABELS[type] || type;
     const k = this.key(identity, accountId, type);
-    let found = false;
-    const task = this.tasks.get(k);
-    if (task) { await task.stop(); this.tasks.delete(k); found = true; }
     const cleanupKey = `${k}:cleanup`;
     const cleanup = this.stopFns.get(cleanupKey);
-    if (cleanup) { try { cleanup(); } catch {} this.stopFns.delete(cleanupKey); found = true; }
-    this.setTaskState(identity, accountId, type, 'stopped', { reason: 'manual' });
+    let outcome = 'not-found';
+    let detail = null;
+    const task = this.tasks.get(k);
+    if (task) {
+      const wasRunning = task.isRunning();
+      const r = await task.stop();
+      this.tasks.delete(k);
+      if (r && r.stopCleanupFailed) { outcome = 'stop-failed'; detail = r.stopCleanupFailed; }
+      else if (r && r.idle === false) { outcome = 'stop-failed'; detail = '在途执行未在限定时间内收尾，清理未完成'; }
+      else outcome = wasRunning ? 'stopped' : 'already-stopped';
+    }
+    if (cleanup) {
+      try { cleanup(); this.stopFns.delete(cleanupKey); if (outcome === 'not-found') outcome = 'stopped'; }
+      catch (e) { this.stopFns.delete(cleanupKey); outcome = 'stop-failed'; detail = e?.message || String(e); }
+    }
+    // 只有真正停下才把任务状态写成 stopped；未命中时保留原状态，避免伪造「已停」
+    if (outcome === 'stopped' || outcome === 'already-stopped') {
+      this.setTaskState(identity, accountId, type, 'stopped', { reason: 'manual' });
+    }
     // 任务全停后立刻停止遮挡轮询：空闲页面不许继续点击
     this.refreshObstacle(identity, accountId);
     await this.publish();
-    return ok({ identity, accountId, type, found });
+    if (outcome === 'stopped') return ok({ identity, accountId, type, status: 'stopped', found: true });
+    if (outcome === 'already-stopped') {
+      return fail(Object.assign(new Error(`${label}当前并没有在运行（可能已被熔断或已停止）`), { code: 'TASK_ALREADY_STOPPED', status: outcome }));
+    }
+    if (outcome === 'stop-failed') {
+      return fail(Object.assign(new Error(`${label}停止未确认：${detail || '清理失败'}`), { code: 'STOP_FAILED', status: outcome }));
+    }
+    if (this.stoppedTaskKeys.has(k)) {
+      return fail(Object.assign(new Error(`${label}刚刚已经停止，当前没有在运行的任务`), { code: 'TASK_ALREADY_STOPPED', status: 'already-stopped' }));
+    }
+    return fail(Object.assign(
+      new Error(`没有找到${label}任务：当前身份/账号下没有在运行的任务（请确认账号标识与活动账号一致）`),
+      { code: 'TASK_NOT_FOUND', status: outcome },
+    ));
   }
   // 只停「本身份+本账号」的任务、订阅与开播探测
   async stopAllFor(identity, accountId) {

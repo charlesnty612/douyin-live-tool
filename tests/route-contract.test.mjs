@@ -69,7 +69,7 @@ function request(port, method, pathname, body) {
     const data = body === undefined ? null : JSON.stringify(body);
     const req = http.request({
       host: '127.0.0.1', port, method, path: pathname,
-      headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {},
+      headers: data ? { 'content-type': 'application/json', 'x-miniapp-request': '1', 'content-length': Buffer.byteLength(data) } : {},
     }, (res) => {
       let buf = '';
       res.setEncoding('utf8');
@@ -233,7 +233,9 @@ try {
   const st = await post('/api/task/stop', { identity: 'talent', accountId: 'default', type: 'comment' });
   check('8.5 停止返回命中结果', st.status === 200 && st.body?.data?.found === true, st.body);
   const stWrong = await post('/api/task/stop', { identity: 'merchant', accountId: 'default', type: 'comment' });
-  check('8.6 用另一身份停止不会命中', stWrong.status === 200 && stWrong.body?.data?.found === false, stWrong.body);
+  // 契约（本轮收紧）：未命中运行中任务必须 404 + TASK_NOT_FOUND，绝不返回 ok 让用户以为刹车生效
+  check('8.6 用另一身份停止不会命中（404，不谎报已停止）',
+    stWrong.status === 404 && stWrong.body?.code === 'TASK_NOT_FOUND', stWrong.body);
   const stNoId = await post('/api/task/stop', { accountId: 'default', type: 'comment' });
   check('8.7 停止缺身份被拒', stNoId.status === 400 && /未知身份/.test(String(stNoId.body?.error)), stNoId.body);
 

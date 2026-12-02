@@ -2,3 +2,6 @@
 .worktrees/
 node_modules/
 *.log
+
+# 内部工程文档与取证记录，只在本地留存，不入库
+docs/

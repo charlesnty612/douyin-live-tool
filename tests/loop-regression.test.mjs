@@ -71,7 +71,7 @@ domain.runtime.getSession = async (sk) => ok(seedSession(domain, sk));
 const request = (method, p, body) => new Promise((resolve, reject) => {
   const data = body === undefined ? null : JSON.stringify(body);
   const req = http.request({ host: '127.0.0.1', port, method, path: p,
-    headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {} },
+    headers: data ? { 'content-type': 'application/json', 'x-miniapp-request': '1', 'content-length': Buffer.byteLength(data) } : {} },
   (res) => {
     let buf = ''; res.setEncoding('utf8');
     res.on('data', c => { buf += c; });

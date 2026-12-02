@@ -83,10 +83,13 @@
         <div class="card">
           <h2 class="card-title">1. 授权</h2>
           <div class="row">
-            <label>账号标识 <input id="auth-account" value="default" autocomplete="off" /></label>
+            <label>当前活动账号 <input id="auth-account" readonly value="—" autocomplete="off" /></label>
+            <label>授权/切换目标账号 <input id="auth-account-input" value="default" autocomplete="off" /></label>
+            <button id="btn-account-switch" class="btn-ghost">切换账号</button>
             <label class="check"><input type="checkbox" id="auth-headless" /> 已授权后后台运行（不显示浏览器窗口）</label>
           </div>
-          <p class="card-note">默认账号标识 <code>default</code>；同一账号标识在达人与抖店商家下是两条独立记录。扫码授权始终显示浏览器窗口。</p>
+          <p class="card-note">「当前活动账号」由服务端确认、只读展示：清除登录数据、停止任务、开播探测都只作用于它。要换账号，先填「授权/切换目标账号」再点「切换账号」，然后重新「连接中控台」。默认 <code>default</code>；同一账号标识在达人与抖店商家下是两条独立记录。扫码授权始终显示浏览器窗口。</p>
+          <div class="status" id="auth-account-hint" role="status" aria-live="polite"></div>
           <div class="row" role="group" aria-label="选择授权身份">
             <button id="btn-authorize-talent" class="btn-primary">达人授权（巨量百应）</button>
             <button id="btn-authorize-merchant" class="btn-primary">抖店商家授权</button>
