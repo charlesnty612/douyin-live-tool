@@ -169,6 +169,24 @@ try {
     await d.dispose();
   }
   {
+    // 批量发送：非数组/非字符串一律拒绝，绝不把 "undefined"/"[object Object]" 发出去
+    const d = await makeDomain();
+    const posted = [];
+    d.deps.postComment = async (page, msg) => { posted.push(msg); return ok(false); };
+    const r1 = await d.sendBatch('talent', 'a', undefined, 1);
+    check('7.1 messages 非数组被拒', r1.ok === false && r1.error.code === 'BAD_MESSAGES', r1.error?.code);
+    const r2 = await d.sendBatch('talent', 'a', [{ a: 1 }], 1);
+    check('7.2 非字符串元素被拒', r2.ok === false && r2.error.code === 'BAD_MESSAGES', r2.error?.code);
+    check('7.3 被拒时零发送', posted.length === 0, posted);
+    // 取消信号：第一条发完后取消，必须如实报告已发条数，不再继续发
+    const ac = new AbortController();
+    d.deps.postComment = async (page, msg) => { posted.push(msg); ac.abort(); return ok(false); };
+    const r3 = await d.sendBatch('talent', 'a', ['甲', '乙', '丙'], 1, { signal: ac.signal, delayMs: 0 });
+    check('7.4 取消后如实报告已发条数', r3.ok === false && r3.error.code === 'BATCH_CANCELLED' && /已发送 1 条/.test(r3.error.message), r3.error?.message);
+    check('7.5 取消后不再继续发送', posted.length === 1, posted);
+    await d.dispose();
+  }
+  {
     // 开播边沿：没启用自动启停时不得消耗边沿（否则之后启用也等不到下一次开播）
     const d = await makeDomain();
     d.state.configs['talent::a'] = { autoStart: { enabled: false, autoMessage: true } };
