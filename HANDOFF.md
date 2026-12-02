@@ -48,5 +48,12 @@
 - 测试取法变更 3 处（断言文本/语义均未改）：新增 `tests/_client-source.mjs` 按 server 顺序拼接前端源码；`client-account.test.mjs`、`markup.test.mjs`、`code-review-round2.test.mjs` 的源码取法由单读 app.js 改为 `clientSource()`（拼接源）。P0-11/12/13、$() id 校验、账号回填断言全部保持原样。
 - 结构门禁 PASS；全量 35/1086/0/0。
 
+## 第五步-a（前端分片清单外置 + 登记守卫）— 已完成
+- 顺序表从 `server.mjs` 抽到 `miniapp/client/parts.json`（12 项有序数组），server 与 `tests/_client-source.mjs` 共读同一份，消除两处顺序表漂移。
+- 新增 `tests/client-parts.test.mjs`：views/*.mjs 每个恰好登记一次、清单无幽灵文件、拼接顺序钉死快照、app.js 必须在最后。
+- 取法变更 1 处（断言语义未变）：`tests/_client-source.mjs` 的 PARTS 由内建常量改为读 parts.json；`server.mjs` 的 CLIENT_PARTS 同理由内建常量改为读清单。
+- 突变验证两向均成立：①临时加未登记 `views/__mutation_probe.mjs` → `FAIL views/__mutation_probe.mjs 恰好登记一次 :: 实际 0 次`（红），删除回 `SUMMARY 16 passed, 0 failed`；②清单临时登记不存在的 `views/__phantom_not_on_disk.mjs` → 3 条 FAIL（红），还原回绿。
+- 全量 36 文件 / 1102 项 / 0 崩溃 / 0 失败；STRUCTURE OK。
+
 ## 后续步骤
-无。domain.mjs 612 行（目标 ≤600）；剩余未搬内容见最终汇报。
+补完 domain 剩余三块（comment / obstacle / lifecycle）到 services，逐块提交；domain.mjs 当前 612 行（目标 ≤600）。
