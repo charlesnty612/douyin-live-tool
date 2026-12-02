@@ -99,18 +99,51 @@ export async function findByExpectation(page, expectation) {
   return null;
 }
 
-/** 面板与设置弹窗的选择器：与原实现逐字一致 */
+/** 面板与设置弹窗的选择器 */
 export const RED_PACKET_SELECTORS = Object.freeze({
   openButton: 'div[class*="liveTools"] div[class^="container"]:has-text("发红包")',
   shopTab: ':text("店铺红包"), div[role="tab"]:has-text("店铺红包"), span:has-text("店铺红包")',
   inactiveRow: 'tr.auxo-table-row:has-text("未生效")',
   activeRows: 'tr.auxo-table-row:has-text("生效中")',
-  voidConfirm: 'button.auxo-btn-primary:has-text("作废"), button.auxo-btn-danger:has-text("作废")',
+  // 所有不可逆确认按钮都必须在「当前可见模态」里找，绝不做全页回退：
+  // 全页 button.auxo-btn-primary 可能命中删除商品、下播确认等别的模态，等于替用户点了另一个不可逆按钮。
+  modalContainer: 'div.auxo-modal-content, [role="dialog"]',
   durationDropdown: 'div.auxo-select:has(span[title="10分钟"]) .auxo-select-selector',
   durationOption: (d) => 'div.auxo-select-item-option[title="' + d + '"]',
   durationOptionFallback: (d) => 'div.auxo-select-item[label="' + d + '"]',
-  confirmButton: 'div.auxo-modal-footer button.auxo-btn-primary:has-text("确定"), button.auxo-btn-primary:has-text("确定")',
 });
+
+/** 允许的限时领取档位：白名单校验通过后才允许拼进选择器 */
+export const RED_PACKET_DURATION_WHITELIST = Object.freeze(['10分钟', '30分钟', '1小时', '2小时']);
+export function isValidDuration(duration) {
+  return RED_PACKET_DURATION_WHITELIST.includes(String(duration ?? '').trim());
+}
+
+/**
+ * 在「当前可见、且正文像红包操作」的模态里按文案找按钮。
+ * 找不到容器 / 没有匹配的模态 / 没有匹配按钮 → 返回 null，调用方必须失败停下。
+ * @param {string[]} texts 允许的按钮文案（整串相等或包含）
+ * @param {string[]} hints 模态标题/正文必须命中的关键词（证明这个弹窗是红包相关）
+ */
+export async function findModalButton(page, texts, hints) {
+  const boxes = await page.$$(RED_PACKET_SELECTORS.modalContainer).catch(() => []);
+  for (const box of boxes || []) {
+    const visible = typeof box.isVisible === 'function' ? await box.isVisible().catch(() => true) : true;
+    if (!visible) continue;
+    const body = String((await box.textContent().catch(() => '')) || '');
+    if (!hints.some((h) => body.includes(h))) continue;
+    const buttons = await box.$$('button').catch(() => []);
+    for (const b of buttons || []) {
+      const t = String((await b.textContent().catch(() => '')) || '').trim();
+      if (!t) continue;
+      if (!texts.some((x) => t === x || t.includes(x))) continue;
+      const disabled = await b.isDisabled?.().catch?.(() => false);
+      if (disabled) continue;
+      return b;
+    }
+  }
+  return null;
+}
 
 /**
  * 打开发红包 → 店铺红包面板（只读预览与投放执行的公共前两步）。
@@ -314,7 +347,9 @@ export async function waitForNewActiveRow(page, { sleep, baselineKeys, expectKey
     // 别人的新红包、旧行状态翻转、首格可读性漂移成新键，都会被算成本次成功（实测复现过）。
     // 也不用「数量净增」：作废没生效时行数不变、同键重投也分不出新旧，都会把假成功说成成功。
     if (typeof expectKey === 'string' && expectKey !== '') {
-      if (snap.candidates.some(c => c.key === expectKey)) {
+      // 与注释一致：必须同时满足「与本次预览完全一致」和「不在投放前基线里」。
+      // 只看 key 有没有出现，会把投放前就存在的同键旧行当成本次新增（不可逆流程的假成功入口）。
+      if (!baseline.has(expectKey) && snap.candidates.some(c => c.key === expectKey)) {
         return { ok: true, activeCount: snap.candidates.length, key: expectKey };
       }
     } else if (snap.candidates.some(c => !baseline.has(c.key))) {
@@ -347,6 +382,11 @@ export async function performSendRedPacket(page, { duration, expectation, signal
   }
   if (typeof duration !== 'string' || duration.trim() === '') {
     return fail(new Error('请选择限时领取时长'));
+  }
+  // 档位白名单：非法值绝不拼进选择器（选择器注入 + 误选其它项）
+  if (!isValidDuration(duration)) {
+    return fail(new Error('限时领取时长必须是 ' + RED_PACKET_DURATION_WHITELIST.join(' / ') +
+      ' 之一：本次输入「' + String(duration) + '」已拒绝，未执行任何操作'));
   }
   // 提交点：记录首个已真实点击的不可逆动作，供失败分支判断"是否已经收不回"
   let committedAt = null;
@@ -434,7 +474,13 @@ export async function performSendRedPacket(page, { duration, expectation, signal
       assertNotAborted(signal);
       await voidBtn.click();
       await nap(1000);
-      const confirm = await page.waitForSelector(RED_PACKET_SELECTORS.voidConfirm, { timeout: 5000 }).catch(() => null);
+      // 作废确认框必须限定在「像红包作废」的当前模态里；找不到就按「无确认弹窗」分支走回查，
+      // 绝不在全页范围里找 button.auxo-btn-primary（可能点到别的不可逆确认）
+      let confirm = null;
+      for (let i = 0; i < 10 && !confirm; i++) {
+        confirm = await findModalButton(page, ['作废'], ['作废', '红包']).catch(() => null);
+        if (!confirm) await nap(500);
+      }
       if (confirm) {
         assertNotAborted(signal);
         await confirm.click();
@@ -536,9 +582,15 @@ export async function performSendRedPacket(page, { duration, expectation, signal
     await option.click();
     await nap(500);
 
-    // 7. 确定（不可逆）
-    const confirmBtn = await page.waitForSelector(RED_PACKET_SELECTORS.confirmButton, { timeout: 5000 }).catch(() => null);
-    if (!confirmBtn) return fail(new Error('找不到投放确认弹窗的「确定」按钮'));
+    // 7. 确定（不可逆）：同样限定在「投放设置」模态内
+    let confirmBtn = null;
+    for (let i = 0; i < 10 && !confirmBtn; i++) {
+      confirmBtn = await findModalButton(page, ['确定'], ['投放', '红包', '限时']).catch(() => null);
+      if (!confirmBtn) await nap(500);
+    }
+    if (!confirmBtn) {
+      return fail(new Error('找不到投放确认弹窗的「确定」按钮（已用容器限定查找，未做全页回退）：投放设置弹窗可能已改版，本次未提交'));
+    }
     assertNotAborted(signal);
     await confirmBtn.click();
     // 投放确定是不可逆提交点：必须在任何 sleep / 取消判断 / 可能失败的动作之前上报，
@@ -549,7 +601,7 @@ export async function performSendRedPacket(page, { duration, expectation, signal
     // 8. 点完确定不再直接报成功——弹窗关闭只说明提交完成，不代表平台已把红包置为
     //    「生效中」（可能仍在审核/已下架）。旧实现只 nap(500) 就 return ok，属于假成功。
     //    先查确认弹窗是否真的关掉，再回读列表要求出现「相对基线新增的生效中行」。
-    const confirmBack = await page.$(RED_PACKET_SELECTORS.confirmButton).catch(() => null);
+    const confirmBack = await findModalButton(page, ['确定'], ['投放', '红包', '限时']).catch(() => null);
     if (confirmBack) {
       return fail(new Error(
         '红包投放确认弹窗未关闭，投放结果未确认：请到中控台人工核对本次投放是否生效后，再清除不可逆标记',

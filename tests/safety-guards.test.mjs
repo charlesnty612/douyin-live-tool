@@ -220,19 +220,32 @@ function rpPage({ activeBefore = [], activeAfter, targetRowText = '首格 ¥5.88
   const order = [];
   let confirmed = false;
   let voidDone = false;
+  let voidOpened = false;
+  let deployOpened = false;
   let activeReads = 0;
   const durationTier = () => durationTierPattern(duration);
   const row = (text, extra = {}) => ({
     textContent: async () => text,
-    $: async (sel) => (sel.includes('作废') && extra.withVoid ? { click: async () => order.push('void-click') } : null),
+    $: async (sel) => (sel.includes('作废') && extra.withVoid ? { click: async () => { order.push('void-click'); voidOpened = true; } } : null),
     // 首格 = 身份：键靠它，缺了就只剩下 '?'（真相里的 td[0] 是红包名）
     $$: async (sel) => (sel === 'td' && text ? [{ textContent: async () => String(text).split(' ')[0] }] : []),
   });
   const target = {
     textContent: async () => targetRowText,
     $$: async (sel) => (sel === 'td' ? [{ textContent: async () => '首格' }] : []),
-    $: async (sel) => (sel.includes('投放') ? { click: async () => order.push('deploy') } : null),
+    $: async (sel) => (sel.includes('投放') ? { click: async () => { order.push('deploy'); deployOpened = true; } } : null),
   };
+  // 真实页面里两个不可逆确认按钮都在 .auxo-modal-content 内：
+  // 生产代码现在只在「可见且像红包操作」的模态里找，替身必须复刻这个结构。
+  const modalBox = (bodyText, buttonText, onClick) => ({
+    isVisible: async () => true,
+    textContent: async () => bodyText,
+    $$: async (sel) => (sel === 'button' ? [{
+      textContent: async () => buttonText,
+      isDisabled: async () => false,
+      click: onClick,
+    }] : []),
+  });
   const page = {
     order,
     isClosed: () => false,
@@ -252,6 +265,17 @@ function rpPage({ activeBefore = [], activeAfter, targetRowText = '首格 ¥5.88
       return null;
     },
     async $$(sel) {
+      if (sel === RED_PACKET_SELECTORS.modalContainer) {
+        // 作废确认框：点过作废后出现（voidConfirm 为 null 表示平台无确认弹窗）
+        if (voidOpened && !voidDone && typeof voidConfirm === 'function') {
+          return [modalBox('确认作废该红包？作废后不可恢复', '作废', async () => { order.push('void-confirm'); voidDone = true; voidConfirm(); })];
+        }
+        // 投放设置弹窗：点过投放后出现；confirmStaysOpen 时确认后仍留着
+        if (deployOpened && (!confirmed || confirmStaysOpen)) {
+          return [modalBox('店铺红包 投放设置 限时领取', '确定', async () => { order.push('confirm'); confirmed = true; })];
+        }
+        return [];
+      }
       if (sel === RED_PACKET_SELECTORS.activeRows) {
         activeReads++;
         if (listThrow === 'before' && activeReads === 1) throw new Error('renderer/iframe reloaded');
@@ -447,8 +471,9 @@ function rpPage({ activeBefore = [], activeAfter, targetRowText = '首格 ¥5.88
     duration: '10分钟', expectation: EXP, sleep: noSleep, readbackTimeoutMs: 0, baselineRecheckMs: 0,
   });
   // 作废回读若先判「作废未生效」，那也是正确的保守停止；此处只要求不报成功。
+  // 作废回读若先判「作废未生效/作废失败」，都是正确的保守停止；此处只要求不报成功。
   check('红包作废 回读时首格读不到不改判成新增',
-    rP.ok === false && /未确认|作废未生效/.test(rP.error?.message || ''), rP.error?.message || rP.value);
+    rP.ok === false && /未确认|作废未生效|作废失败/.test(rP.error?.message || ''), rP.error?.message || rP.value);
 }
 {
   // 旧行在基线时还不含「生效中」（被过滤），回读窗口内变成「生效中」。这不是本次投放的结果。
@@ -527,18 +552,28 @@ function rpPage({ activeBefore = [], activeAfter, targetRowText = '首格 ¥5.88
   const page = rpPage({ activeBefore: ['旧 ¥1.00 10分钟 生效中'], activeAfter: [], voidConfirm: () => {} });
   const origL = page.$$.bind(page);
   let confirmedL = false;
-  const origConfirm = page.waitForSelector.bind(page);
-  page.waitForSelector = async (sel) => {
-    const r = await origConfirm(sel);
-    if (sel === RED_PACKET_SELECTORS.confirmButton && r) {
-      const clickOrig = r.click.bind(r);
-      return { click: async () => { await clickOrig(); confirmedL = true; } };
-    }
-    return r;
-  };
+  // 生产代码现在从「投放设置模态」里找确定按钮（容器限定，不再全页回退）：
+  // 这里在模态按钮外面包一层，点过确定之后让 activeRows 读取抛错，模拟表格重载。
   page.$$ = async (sel) => {
     if (sel === RED_PACKET_SELECTORS.activeRows && confirmedL) throw new Error('renderer reloaded');
-    return origL(sel);
+    const boxes = await origL(sel);
+    if (sel !== RED_PACKET_SELECTORS.modalContainer) return boxes;
+    return boxes.map((box) => ({
+      isVisible: box.isVisible,
+      textContent: box.textContent,
+      $$: async (s) => {
+        const buttons = await box.$$(s);
+        return buttons.map((b) => ({
+          textContent: b.textContent,
+          isDisabled: b.isDisabled,
+          click: async () => {
+            const text = await b.textContent();
+            await b.click();
+            if (text === '确定') confirmedL = true;
+          },
+        }));
+      },
+    }));
   };
   const rL = await performSendRedPacket(page, {
     duration: '10分钟', expectation: EXP, sleep: noSleep, readbackTimeoutMs: 0, baselineRecheckMs: 0,

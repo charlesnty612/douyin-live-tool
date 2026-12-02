@@ -334,8 +334,8 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/redpacket/clear-irreversible') {
         const body = await readBody(req);
-        // 必须带身份：标记属于「哪个身份的红包被作废/投放」，不允许另一身份清除
-        const r = await domain.clearIrreversible(readIdentity(body));
+        // 必须带身份与账号：标记属于「哪个身份/账号的红包被作废或投放」，不允许别的身份或账号清除
+        const r = await domain.clearIrreversible(readIdentity(body), readAccountId(body));
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/task/stop') {

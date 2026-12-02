@@ -26,12 +26,28 @@ import {
 // 而不是只测孤立模块。除注入点外没有任何行为分支。
 const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: '评论监听' };
 
+// 红包预览 token：短时效 + 数量上限。预览快照只对「刚看过的那一次投放」有效，
+// 几小时前的金额/份数可能早已变化，绝不能长期可复用。
+export const RED_PACKET_TOKEN_TTL_MS = 3 * 60 * 1000;
+export const RED_PACKET_TOKEN_MAX = 5;
+
 // 可中断等待：红包投放里的每个 1.5s 间隔都要能被「取消」打断，否则用户点取消后仍会继续点确定
 const abortableDelay = (ms, signal) => new Promise((resolve) => {
   if (signal?.aborted) return resolve(fail(Abort()));
   const timer = setTimeout(() => resolve(ok(true)), ms);
   signal?.addEventListener?.('abort', () => { clearTimeout(timer); resolve(fail(Abort())); }, { once: true });
 });
+
+// 有界 Result：超时返回明确失败，而不是让「取消讲解」把停止流程拖住
+function withTimeoutResult(promise, ms, message) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fail(new Error(message || '操作超时'))), ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); resolve(fail(e)); },
+    );
+  });
+}
 
 export function defaultDeps() {
   return {
@@ -830,6 +846,9 @@ export class DouyinDomain {
     const k = this.key(identity, accountId, 'popup');
     if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
     let index = -1, round = 0;
+    // 记录「当前真正在讲解的商品」：只由 performPopup 成功置位、收尾/被取消后清空。
+    // 停止时按它取消，绝不用 index 猜（index=-1 时旧实现会去取消 queue[0]，误杀用户手动开的讲解）。
+    let activeItem = null;
     // 互斥/时序统一交给 popup-schedule（代次 + 单飞锁），domain 不再各自维护副本
     const gate = createPopupGate();
     const withPageLock = (fn) => gate.withLock(fn);
@@ -852,6 +871,7 @@ export class DouyinDomain {
             onRetryError: (e) => this.emit('warn', { message: `讲解失败，重试中：${e.message}` }) },
         );
         if (!isOk(r)) return r;
+        activeItem = item;
         this.emit('popup', { identity, accountId, goodsId: item.id, goodsName: item.name, index: index + 1, total: queue.length, round, phase: 'displaying' });
         if (item.displayMs > 0) {
           const { sleep } = await import('./tasks.mjs');
@@ -862,6 +882,7 @@ export class DouyinDomain {
               if (!shouldCancelAfterDisplay({ epochAtStart, gate, signal, item })) return;
               const c = await this.deps.cancelPopup(s.page, item.id, signal);
               if (isFail(c)) this.logger.warn(`取消讲解失败：${c.error.message}`);
+              else activeItem = null;
             });
           }
         }
@@ -879,7 +900,19 @@ export class DouyinDomain {
           this.refreshObstacle(identity, accountId);
         }
       },
-      onStop: async () => { await this.deps.cancelPopup(s.page, queue[Math.max(0, index)]?.id).catch(() => {}); },
+      // 停止清理：只取消「确实在讲解」的那一件，并且走页面锁 + 5 秒上限。
+      // 失败要抛出（由 createIntervalTask 记录 stopCleanupFailed），不能悄悄当作已停干净。
+      onStop: async () => {
+        const target = activeItem;
+        activeItem = null;
+        if (!target) return;
+        const c = await withTimeoutResult(
+          withPageLock(() => this.deps.cancelPopup(s.page, target.id, undefined)),
+          5000,
+          `取消讲解「${target.name || target.id}」超时`,
+        );
+        if (!isOk(c)) throw new Error(`停止时取消当前讲解失败：${c.error.message}`);
+      },
     });
     // 点名：定位用户选中序号 → 取消当前讲解（若不同）→ 对目标执行真实 performPopup
     task.jump = async (position) => {
@@ -895,7 +928,12 @@ export class DouyinDomain {
           emit: this.emit, identity, accountId, logger: this.logger,
         }));
         if (jumpIsPreempted(myEpoch, gate)) return fail(new Error('点名被新的操作抢占，已作废'));
-        if (isOk(r)) { index = r.value.position - 1; round = 0; await this.publish(); }
+        if (isOk(r)) {
+          index = r.value.position - 1;
+          round = 0;
+          activeItem = queue[index] || null;
+          await this.publish();
+        }
         return r;
       } finally { clearTimeout(timer); }
     };
@@ -1386,13 +1424,25 @@ export class DouyinDomain {
     if (!isValidExpectation({ identity: preview.identity, amount: preview.amount, count: preview.count })) {
       return this.failResult('预览到的红包金额/身份不可用（金额未读到或为 0）：为避免误投放，本工具不允许确认');
     }
+    // 新预览到来前清理：过期项 + 同账号旧预览（同账号重预览后，旧快照不该还能投放）
+    this.prunePendingRedPackets();
     const token = 'rp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     this.pendingRedPacket.set(token, {
       identity, accountId, at: Date.now(),
+      expiresAt: Date.now() + RED_PACKET_TOKEN_TTL_MS,
       expectation: { identity: preview.identity, amount: preview.amount, count: preview.count ?? null },
     });
+    for (const [k, item] of [...this.pendingRedPacket]) {
+      if (k !== token && item.identity === identity && item.accountId === accountId) this.pendingRedPacket.delete(k);
+    }
+    // 上限兜底：token 只增不减会让预览无限堆积
+    while (this.pendingRedPacket.size > RED_PACKET_TOKEN_MAX) {
+      const oldest = [...this.pendingRedPacket.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0))[0];
+      if (!oldest) break;
+      this.pendingRedPacket.delete(oldest[0]);
+    }
     await this.publish();
-    return ok({ token, ...preview });
+    return ok({ token, expiresAt: Date.now() + RED_PACKET_TOKEN_TTL_MS, ttlMs: RED_PACKET_TOKEN_TTL_MS, ...preview });
   }
   async sendRedPacket(identity, accountId, { token, duration, confirm } = {}) {
     try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
@@ -1402,13 +1452,20 @@ export class DouyinDomain {
     if (this.state.runtime.irreversible) {
       return this.failResult('上一次红包操作已发生不可逆动作，请先人工核查并点「我已核查」清除标记，再重新预览投放');
     }
-    const pending = this.pendingRedPacket.get(String(token || ''));
+    const tokenKey = String(token || '');
+    const pending = this.pendingRedPacket.get(tokenKey);
     if (!pending) return this.failResult('预览已失效：请重新预览并在预览结果上确认投放');
-    // 一次性：无论成功失败先消费，避免用同一份快照反复提交
-    this.pendingRedPacket.delete(String(token));
+    // 先校验身份/账号/时效，再消费：不匹配时保留 token，
+    // 用户切回正确账号仍能用这份预览（旧实现先 delete，误点一下就白预览了）。
     if (pending.identity !== identity || pending.accountId !== accountId) {
-      return this.failResult('预览与当前身份/账号不一致，已作废；请重新预览');
+      return this.failResult('预览与当前身份/账号不一致：请切回该账号再投放（本次未消费这份预览）');
     }
+    if (pending.expiresAt && Date.now() > pending.expiresAt) {
+      this.pendingRedPacket.delete(tokenKey);
+      return this.failResult('预览已过期（有效期 ' + Math.round(RED_PACKET_TOKEN_TTL_MS / 1000) + ' 秒）：请重新预览后再投放');
+    }
+    // 一次性：校验通过后立即消费，避免用同一份快照反复提交
+    this.pendingRedPacket.delete(tokenKey);
     const s = this.sessionOf(identity, accountId);
     if (!s || !s.page) return this.failResult('请先连接抖音中控台，再投放红包');
 
@@ -1428,14 +1485,22 @@ export class DouyinDomain {
         void this.publish().catch(() => {});
       },
     });
-    await this.publish();
+    // 结果优先，落盘其次：Store 写失败不能把「明确的业务失败」变成含糊的 500，
+    // 也不能抹掉「已发生不可逆操作」这个更重要的信息。
+    let persistError = null;
+    try { await this.publish(); } catch (e) { persistError = e?.message || String(e); }
     if (!isOk(res)) {
       // 模块层在提交点上已给出"不可逆需人工核查"的准确表述：不重复追加，
       // 但仍以本地回调状态兜底（防止未来模块漏报时 domain 侧把它说成普通失败）
-      const msg = irreversible && !/不可逆/.test(res.error.message)
+      let msg = irreversible && !/不可逆/.test(res.error.message)
         ? res.error.message + '（已发生不可逆操作：作废或投放已提交，请到中控台人工核查红包状态）'
         : res.error.message;
+      if (persistError) msg += '（状态落盘失败：' + persistError + '，重启后可能丢失本次标记，请优先到中控台核查）';
       return this.failResult(msg);
+    }
+    if (persistError) {
+      this.logger.warn('红包结果已返回但状态落盘失败：' + persistError);
+      return ok({ ...(res.value || {}), irreversible, persistError });
     }
     return ok({ ...(res.value || {}), irreversible });
   }
@@ -1446,7 +1511,7 @@ export class DouyinDomain {
   // A 再预览时就会以为"没人被阻断"——这正是跨身份串号。
   // 兼容旧状态：早期状态里可能没有 identity 字段，此时按"当前活动身份"认定归属，
   // 仍要求调用方显式给出身份，绝不做无身份清除。
-  async clearIrreversible(identity) {
+  async clearIrreversible(identity, accountId) {
     // 先自己判一次，给用户可读的提示；不要让 requireIdentityDef 的
     // "未知身份：undefined（只接受 talent / merchant）" 这种内部措辞直接暴露到界面
     if (!isKnownIdentity(identity)) {
@@ -1460,9 +1525,23 @@ export class DouyinDomain {
     if (owner && owner !== identity) {
       return this.failResult('当前不可逆标记属于' + IDENTITY_DEFS[owner].fullLabel + '：请切换回该身份、人工核查后再清除，不能用另一身份清掉它的警告');
     }
+    // 账号也必须对上：同身份下另一个账号不能清掉这条警告（标记属于某个账号的具体事实）。
+    // 历史数据缺 accountId 时按当前活动账号兼容。
+    const ownerAccount = typeof flag.accountId === 'string' && flag.accountId ? flag.accountId : this.activeAccountId();
+    if (ownerAccount && accountId && ownerAccount !== accountId) {
+      return this.failResult('当前不可逆标记属于账号 ' + ownerAccount + '：请切回该账号、人工核查后再清除，不能用账号 ' + accountId + ' 清掉它的警告');
+    }
     this.state.runtime.irreversible = null;
     await this.publish();
-    return ok({ cleared: true, owner: owner || identity });
+    return ok({ cleared: true, owner: owner || identity, accountId: ownerAccount || accountId || null });
+  }
+  // 清掉已过期的预览 token（每次预览/投放前调用，避免过期项长期留在快照里）
+  prunePendingRedPackets(now = Date.now()) {
+    let n = 0;
+    for (const [token, item] of [...this.pendingRedPacket]) {
+      if (item.expiresAt && now > item.expiresAt) { this.pendingRedPacket.delete(token); n++; }
+    }
+    return n;
   }
   // 按账号作废红包预览 token：清除/换账号只影响该账号，不牵连另一身份
   discardRedPacketsFor(identity, accountId, reason) {
