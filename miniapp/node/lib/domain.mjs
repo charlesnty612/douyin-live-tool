@@ -388,14 +388,29 @@ export class DouyinDomain {
     return this.failResult(message, code);
   }
 
+  // 写回前复检：会话已被断开/切换/清除，或对象已释放，立即作废在途链。
+  // 必须与 upsertAccount 紧邻调用，中间不许夹 await——否则 epoch 可能在 await
+  // 期间被别的路径递增，作废判定就形同虚设（P1-1 TOCTOU）。
+  #staleForWrite(tokenEpoch) {
+    return this.disposed || tokenEpoch !== this.runtimeEpoch;
+  }
+  // 会话已关的出栈账号必须把连接状态复位；会话仍存活则保持现值，
+  // 不许为了整齐把活着的会话标成断开（P1-5）。
+  #resetConnectStateByKey(key) {
+    if (!this.connectStates.has(key)) return;
+    const s = this.runtime.contexts.get(key);
+    const alive = Boolean(s && s.page && !s.page.isClosed?.() && !s.context?.isClosed?.());
+    if (!alive) this.setConnectState(key, 'disconnected');
+  }
+
   // authorize/connect 前确保「这次操作的身份 + 账号」就是活动身份与活动账号。
   // 只在真的需要切换时才走 switchIdentity（它负责 409 阻断与清理）。
   async ensureActive(identity, accountId, { force = false } = {}) {
     const active = this.activeIdentity();
-    if (active === identity && this.activeAccountId() === accountId) return { ok: true };
+    if (active === identity && this.activeAccountId() === accountId) return { ok: true, epoch: this.runtimeEpoch };
     const r = await this.switchIdentity(identity, accountId, { force });
     if (!isOk(r)) return { ok: false, message: r.error.message, code: r.error.code };
-    return { ok: true, switched: true };
+    return { ok: true, switched: true, epoch: this.runtimeEpoch };
   }
   // 业务动作守卫：只能操作当前活动身份，绝不串到另一身份
   assertActive(identity) {
@@ -471,6 +486,7 @@ export class DouyinDomain {
       }
       this.runtimeEpoch += 1; // 作废在途 connect/authorize
       const t = await this.teardownAccount(identity, curAccount, { reason: 'account-switched' });
+      this.#resetConnectStateByKey(this.sessionKey(identity, curAccount));
       this.state.runtime.accountId = accountId;
       this.state.runtime.connected = false;
       this.state.runtime.authorized = false;
@@ -507,6 +523,10 @@ export class DouyinDomain {
     }
     await this.waitAuthIdle();
     await this.closeSessionsOf(active);
+    // 旧身份的出栈账号：会话真关了才复位状态，仍存活则保持（P1-5）
+    for (const k of [...this.connectStates.keys()]) {
+      if (k.startsWith(`${active}::`)) this.#resetConnectStateByKey(k);
+    }
     if (this.ai?.bind?.identity === active) { try { this.ai.stop(); } catch {} }
     // 切换活动身份 = 换中控台：旧身份的待确认回复随切换作废并清空，
     // 不允许「切回来再发」这种跨身份滞留（用户 2026-12-01 明确）。
@@ -539,7 +559,7 @@ export class DouyinDomain {
     try {
       const gate = await this.ensureActive(identity, accountId, { force });
       if (!gate.ok) return this.resetConnectStateAfterFailure(identity, accountId, gate.message, 'failed', gate.code);
-      token.epoch = this.runtimeEpoch; // ensureActive 内的主动切换不算「被取消」
+      token.epoch = gate.epoch; // ensureActive 内的主动切换不算「被取消」
       const existing = this.sessionOf(identity, accountId);
       const healthy = Boolean(existing && existing.page && !existing.page.isClosed?.() && !existing.context?.isClosed?.());
       if (healthy && this.state.runtime.connected && this.activeIdentity() === identity && this.activeAccountId() === accountId) {
@@ -556,7 +576,11 @@ export class DouyinDomain {
       if (running.length && force) await this.stopAllFor(identity, accountId);
       const r = await this.runtime.getSession(key, { headless });
       if (!isOk(r)) return this.resetConnectStateAfterFailure(identity, accountId, r.error.message);
-      if (token.epoch !== this.runtimeEpoch) { await this.runtime.closeSession(key); return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' })); }
+      if (token.epoch !== this.runtimeEpoch) {
+        await this.runtime.closeSession(key);
+        this.setConnectState(key, 'disconnected');
+        return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
+      }
       const { page } = r.value;
       // 按身份打开并校验各自中控台；跨身份地址不会被判成功
       const guard = await this.deps.connectPage(page, undefined, { identity });
@@ -566,11 +590,17 @@ export class DouyinDomain {
       }
       if (token.epoch !== this.runtimeEpoch) {
         await this.runtime.closeSession(key);
+        this.setConnectState(key, 'disconnected');
         return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
       }
       // 同一身份只保留一条会话：换账号即关闭旧会话（登录态保留在磁盘）
       await this.keepOnlySession(identity, key);
       const name = await this.deps.getAccountName(page, { identity });
+      if (this.#staleForWrite(token.epoch)) {
+        await this.runtime.closeSession(key);
+        this.setConnectState(key, 'disconnected');
+        return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
+      }
       const acc = this.upsertAccount(identity, accountId, name.value, def);
       this.state.runtime.connected = true;
       this.state.runtime.identity = identity;
@@ -616,7 +646,7 @@ export class DouyinDomain {
     const controller = new AbortController();
     controller.identityLabel = def.label;
     controller.identity = identity;
-    const epoch = this.runtimeEpoch;
+    const epoch = gate.epoch;
     this.authControllers.set(key, controller);
     this.setConnectState(key, 'authorizing');
     try {
@@ -641,6 +671,7 @@ export class DouyinDomain {
       if (this.runtimeEpoch !== epoch) {
         // 期间发生了断开/切换：绝不回写账号或 authorization 状态
         await this.runtime.closeSession(key);
+        this.setConnectState(key, 'disconnected');
         return fail(Object.assign(new Error('授权已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
       }
       if (!isOk(loginR)) {
@@ -656,6 +687,11 @@ export class DouyinDomain {
       const authPage = loginR.value && typeof loginR.value === 'object' && loginR.value.page ? loginR.value.page : null;
       if (authPage) r.value.page = authPage;
       const name = await this.deps.getAccountName(r.value.page, { identity });
+      if (this.#staleForWrite(epoch)) {
+        await this.runtime.closeSession(key);
+        this.setConnectState(key, 'disconnected');
+        return fail(Object.assign(new Error('授权已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
+      }
       const acc = this.upsertAccount(identity, accountId, name.value, def);
       // 授权成功不等于连上中控台：身份已知，但 connected 必须为 false，
       // 用户要再点「连接中控台」按身份校验（旧实现在已连接状态重新授权后会残留 connected=true）
@@ -710,6 +746,8 @@ export class DouyinDomain {
     try { this.ai?.discardPending?.('disconnected'); } catch {}
     const targets = this.runtime.listSessions();
     for (const id of targets) await this.runtime.closeSession(id);
+    // 全部断开：所有账号的连接状态都必须显式复位，不能让界面继续显示已连接（P1-5）
+    for (const k of [...this.connectStates.keys()]) this.setConnectState(k, 'disconnected');
     this.state.runtime.connected = false;
     this.state.runtime.identity = null;
     this.state.runtime.accountId = null;
@@ -794,6 +832,8 @@ export class DouyinDomain {
     // 4) 磁盘确认已删除后才改状态
     this.state.accounts = this.state.accounts.filter(a => !(a.id === accountId && a.identity === identity));
     delete this.state.configs[key];
+    // 账号已删：连接状态一并移除，账号都不存在了不该留状态（P1-5）
+    this.connectStates.delete(key);
     // 该账号的任务状态一并清掉：账号已删除，界面不该再显示它的任务
     this.clearTaskStates(`${key}:`);
     if (this.state.runtime.identity === identity && this.state.runtime.accountId === accountId) {
@@ -815,6 +855,8 @@ export class DouyinDomain {
   // 没打开会话的账号，磁盘登录态同样必须被删掉，否则就是假清除。
   async purgeAll() {
     this.runtimeEpoch += 1; // 作废在途 connect/authorize
+    // 账号全部清除：不留任何连接状态（P1-5）
+    this.connectStates.clear();
     // 1) 中止全部在途授权并等它们退出（避免授权完成后再写回账号/profile）
     this.cancelAllAuth();
     const authIdle = await this.waitAuthIdle();
