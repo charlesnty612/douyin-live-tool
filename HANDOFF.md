@@ -12,7 +12,13 @@
 ## 债务台账
 | # | 债务 | 触发删除的时点 | 状态 |
 |---|------|----------------|------|
-| D1 | `tasks.mjs` 仍再导出 `createBreaker / sleep / runWithRetry / STOP_IDLE_TIMEOUT_MS / createIntervalTask` 五个基座函数，仅为兼容 `code-review-round2.test.mjs`、`loop-regression.test.mjs` 的旧导入路径 | **搬 accounts/live-watch（第二步）结束时**：必须删除这 5 个再导出，并把两处测试导入迁到 `jobs-runtime.mjs`（`buildQueue/prepareMessages` 仍留在 `tasks.mjs`），不许长期留着 | 待第二步关闭 |
+| D1 | `tasks.mjs` 的 5 个基座兼容再导出 | 第二步结束时删除并迁调用方 | **已关闭**：`tasks.mjs` 再导出已删；`code-review-round2.test.mjs` 的 `createIntervalTask`、`loop-regression.test.mjs` 的 `runWithRetry` 改从 `jobs-runtime.mjs` 导入（`buildQueue/prepareMessages` 仍从 `tasks.mjs`），断言语义未改 |
 
-## 第二步（搬 accounts 与 live-watch）— 待做
-纯搬迁、单独一次提交；若方案与代码不符先隔离取证再报裁决。
+## 第二步（搬 accounts 与 live-watch）— 已完成
+- 新增 `services/accounts.mjs`(666) 与 `services/live-watch.mjs`(221)，纯搬迁：方法体逐字取自 domain，仅两个 #私有方法改 _ 前缀（私有语法搬出类后不可用，行为不变）；install 装回 domain 实例，this.X 仍指向同一份状态。
+- `domain.mjs`：1919 → 1072 行（净减 847）；`app.js` 1398 未动。
+- 债务 D1 已关闭（见上表）；两处测试只改导入取法，断言语义未改。
+- 结构门禁 5/5 PASS；全量 35/1086/0/0。
+
+## 后续步骤
+第三步搬 catalog/shelf 与 red-packet；第四步搬 ai 与 logs/stats，domain 退成门面。

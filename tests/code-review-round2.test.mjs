@@ -11,7 +11,7 @@ import { listAvailable, removeGoods } from '../miniapp/node/lib/shelf.mjs';
 import { startCompassListener } from '../miniapp/node/lib/douyin-dom.mjs';
 import { BrowserRuntime } from '../miniapp/node/lib/browser-runtime.mjs';
 import { selectVoidTarget } from '../miniapp/node/lib/red-packet.mjs';
-import { createIntervalTask } from '../miniapp/node/lib/tasks.mjs';
+import { createIntervalTask } from '../miniapp/node/lib/jobs-runtime.mjs';
 import { ok, fail, isOk, SendUnconfirmed } from '../miniapp/node/lib/result.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));

@@ -1,11 +1,7 @@
 // 任务调度与话术：商品轮播计划 + 话术准备。
 // 长驻任务基座（createBreaker / sleep / runWithRetry / STOP_IDLE_TIMEOUT_MS /
-// createIntervalTask）已搬迁至 jobs-runtime.mjs；此处再导出是临时转发壳，
-// 为不破坏现有测试与旧导入路径而保留，待调用方迁移后删除。
+// createIntervalTask）已搬迁至 jobs-runtime.mjs；第二步已把调用方迁完，兼容再导出已删除。
 import { ok, fail } from './result.mjs';
-export {
-  createBreaker, sleep, runWithRetry, STOP_IDLE_TIMEOUT_MS, createIntervalTask,
-} from './jobs-runtime.mjs';
 
 // 商品轮播计划：把用户配置规范成可执行的队列项
 export function buildQueue(config) {

@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { start } from '../miniapp/node/server.mjs';
 import { ok, fail, SendUnconfirmed, isSendUnconfirmed } from '../miniapp/node/lib/result.mjs';
 import { postComment } from '../miniapp/node/lib/douyin-dom.mjs';
-import { runWithRetry, buildQueue, prepareMessages } from '../miniapp/node/lib/tasks.mjs';
+import { runWithRetry } from '../miniapp/node/lib/jobs-runtime.mjs';
+import { buildQueue, prepareMessages } from '../miniapp/node/lib/tasks.mjs';
 import { platformSupportError } from '../miniapp/node/lib/browser-runtime.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
