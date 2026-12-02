@@ -22,6 +22,7 @@ import { installCatalogService } from './services/catalog.mjs';
 import { installRedPacketService } from './services/red-packet.mjs';
 import { installAiService } from './services/ai.mjs';
 import { installCommentService } from './services/comment.mjs';
+import { installObstacleService } from './services/obstacle.mjs';
 import { LiveStatusWatcher, claimLiveTransition, clearLiveTransition, planAutoStartActions, formatOrchestrateResult, AUTO_START_TASK_LABELS } from './live-status.mjs';
 import { createObstacleGuard, OBSTACLE_SELECTORS } from './obstacle.mjs';
 import {
@@ -110,6 +111,7 @@ export class DouyinDomain {
     installRedPacketService(this); // 第三步纯搬迁：red-packet 方法体（含 redPacketSnapshot）已移到 services/red-packet.mjs
     installAiService(this); // 第四步纯搬迁：ai 方法体已移到 services/ai.mjs
     installCommentService(this); // 第五步纯搬迁：comment/listener 方法体已移到 services/comment.mjs
+    installObstacleService(this); // 第六步纯搬迁：obstacle 方法体已移到 services/obstacle.mjs
   }
 
   // 顶层与元素级形状校验：磁盘内容不可信（手改、截断、旧版本），
@@ -251,55 +253,6 @@ export class DouyinDomain {
 
   // ===== 身份边界 =====
   // 会话键 = 身份 + 账号：达人/商家各自独立浏览器分区、独立任务、独立配置
-  // ===== 弹窗遮挡守卫（讲解录制引导）=====
-  // 只在「该会话有任务在跑」时轮询；无任务立即停，绝不在空闲页面乱点。
-  obstacleGuardFor(identity, accountId, page) {
-    if (!page) return null;
-    const key = this.sessionKey(identity, accountId);
-    let g = this.obstacleGuards.get(key);
-    // 页面被替换（重连换页 / 授权换标签）：先停旧守卫再按新页重建，
-    // 绝不出现「旧守卫靠 getter 漂移 + 新建守卫」两个守卫同时点同一引导（P1-2）。
-    if (g && g.boundPage !== page) {
-      try { g.stop(); } catch {}
-      g = null;
-    }
-    if (!g) {
-      g = createObstacleGuard(page, [OBSTACLE_SELECTORS.RECORDING_GUIDE], {
-        logger: {
-          debug: (m) => this.logger.info?.(m),
-          info: (m) => this.logger.info?.(m),
-          warn: (m) => this.logger.warn?.(m),
-        },
-      });
-      g.boundPage = page; // 守卫只轮询绑定那一刻的页；换页必须显式重建，不靠 getter 漂移
-      this.obstacleGuards.set(key, g);
-    }
-    return g;
-  }
-  refreshObstacle(identity, accountId) {
-    const s = this.sessionOf(identity, accountId);
-    if (!s || !s.page) return;
-    const prefix = this.sessionKey(identity, accountId) + ':';
-    const running = [...this.tasks.entries()].some(([k, t]) => k.startsWith(prefix) && t.isRunning());
-    const g = this.obstacleGuardFor(identity, accountId, s.page);
-    if (!g) return;
-    // getter 固定返回守卫创建时绑定的那一页，不再漂移去读「会话当前页」
-    if (running) g.startPolling(() => g.boundPage || null);
-    else g.stop();
-  }
-  // 定向停某账号的遮挡守卫并从表移除（账号移除/换页兜底）；整表清由 stopAllObstacles 负责
-  stopObstacleFor(identity, accountId) {
-    const key = this.sessionKey(identity, accountId);
-    const g = this.obstacleGuards.get(key);
-    if (!g) return;
-    try { g.stop(); } catch {}
-    this.obstacleGuards.delete(key);
-  }
-  stopAllObstacles() {
-    for (const g of this.obstacleGuards.values()) { try { g.stop(); } catch {} }
-    this.obstacleGuards.clear();
-  }
-
   // ===== 通用停止 / 清理 =====
   // 停止必须显式给身份：缺身份一律拒绝，绝不按 accountId 猜归属
   // 返回值是真实结果：stopped / already-stopped / not-found / stop-failed。

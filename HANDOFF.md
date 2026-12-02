@@ -61,5 +61,12 @@
 - 测试零改动（这批无源码文本断言落在 comment 段）；全量 36/1102/0/0；STRUCTURE PASS 20/20。
 - 基线随步收紧：domain.mjs 612 → 413。
 
+## 第六步-b（搬 obstacle 到 services）— 已完成
+- 新增 `services/obstacle.mjs`(59)，纯搬迁：4 个方法 obstacleGuardFor / refreshObstacle / stopObstacleFor / stopAllObstacles，函数体逐字取自 domain，仅 class 方法声明改顶层函数声明；install 装回实例。只依赖 `../obstacle.mjs` 纯工具，服务间零 import。
+- `domain.mjs`：413 → 366 行（净减 47；搬走 49 行块 + 2 行 install/import）；`app.js` 64 行未动。
+- 命名说明：保留 obstacle 而非 popup-guard，因为它守的是「弹窗遮挡引导」这一类页面遮挡，且 domain 早有同名纯工具 `obstacle.mjs`（createObstacleGuard / OBSTACLE_SELECTORS），服务与工具同名同prefix 便于定位。
+- 测试零改动（无源码文本断言落在 obstacle 段）；全量 36/1102/0/0；STRUCTURE PASS 21/21。
+- 基线随步收紧：domain.mjs 413 → 366。
+
 ## 后续步骤
-补完 domain 剩余两块（obstacle / lifecycle）到 services，逐块提交；domain.mjs 当前 413 行（目标 ≤600）。
+补完 domain 剩余一块（lifecycle / stop-cleanup）到 services；domain.mjs 当前 366 行（目标 ≤600，已达标）。
