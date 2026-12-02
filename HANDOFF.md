@@ -26,5 +26,12 @@
 - 测试取法变更 1 处：`popup-sequence.test.mjs` 第 100-101 行源码取法由单读 domain.mjs 改为拼接 domain.mjs + services/catalog.mjs；5 条断言文本/语义均未改（仍校验 gate.stillCurrent / shouldCancelAfterDisplay / gate.bumpJump / popup-schedule import / 无 turnEpoch）。
 - 基线随步收紧：domain.mjs 1935 → 834 实测值。结构门禁 PASS；全量 35/1086/0/0。
 
+## 第三步-b（搬 red-packet 红包编排）— 已完成
+- 新增 `services/red-packet.mjs`(185)，纯搬迁：7 个方法 redPacketSnapshot / previewRedPacket / sendRedPacket / clearIrreversible / prunePendingRedPackets / discardRedPacketsFor / discardRedPackets。其中 redPacketSnapshot 夹在 AI 段（aiModels 之后、红包段注释之前），按能力归红包一并迁出，domain 不留。
+- 两个 token 常量 RED_PACKET_TOKEN_TTL_MS / RED_PACKET_TOKEN_MAX 迁到服务内并透明再导出，对外导入路径不变（red-packet-safety.test.mjs 断言未改）。
+- `domain.mjs`：834 → 667 行（净减 167）；`app.js` 1398 未动。
+- 测试取法变更 1 处：`code-review-round2.test.mjs` 第 285 行 domSrc 取法由单读 domain.mjs 改为拼接 domain.mjs + services/red-packet.mjs；P1-3 断言文本与语义未改。（P1-4 aiSetConfig 将在第四步-a 拼 ai 服务时同样处理。）
+- 基线随步收紧：domain.mjs 834 → 667 实测值。结构门禁 PASS；全量 35/1086/0/0。
+
 ## 后续步骤
-第三步-b 搬 red-packet（含夹在 AI 段的 redPacketSnapshot）；第四步搬 ai 与 logs/stats，domain 退成门面；前端拆 api.mjs 与 views/。
+第四步搬 ai 与 logs/stats，domain 退成门面；前端拆 api.mjs 与 views/。

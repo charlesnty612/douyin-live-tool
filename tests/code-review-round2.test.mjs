@@ -282,7 +282,10 @@ const makeDomain = async (deps = {}) => {
 }
 // ===== 补充 P1 守卫：P1-3/4/8/9 =====
 {
-  const domSrc = readFileSync(path.join(LIB, 'domain.mjs'), 'utf8');
+  // 取法变更（第三步-b red-packet 纯搬迁）：clearIrreversible 的 P1-3 守卫源码已迁到
+  // services/red-packet.mjs，断言文本/语义不变，只把源码取法扩展为 domain + red-packet 拼接。
+  const domSrc = readFileSync(path.join(LIB, 'domain.mjs'), 'utf8')
+    + readFileSync(path.join(LIB, 'services', 'red-packet.mjs'), 'utf8');
   const ddSrc = readFileSync(path.join(LIB, 'douyin-dom.mjs'), 'utf8');
   const shSrc = readFileSync(path.join(LIB, 'shelf.mjs'), 'utf8');
   check('P1-3 空 accountId 不能绕过不可逆标记归属校验', /ownerAccount && \(!accountId \|\| ownerAccount !== accountId\)/.test(domSrc));
