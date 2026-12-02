@@ -1,0 +1,11 @@
+# 统一 LF 检出。
+# Windows 上 core.autocrlf=true 会把文本文件检出成 CRLF，这会让 tests/markup.test.mjs
+# 的 /showTab[\s\S]{0,600}/ 因每行多一个 \r 而超出窗口，产生假失败（已实测 598 -> 613）。
+# 源码本身不依赖行尾，但仓库必须让任何克隆拿到同一份字节。
+* text=auto eol=lf
+
+# 二进制：禁止行尾规范化
+*.png binary
+*.ico binary
+*.ttf binary
+*.wasm binary

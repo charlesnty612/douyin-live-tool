@@ -1,0 +1,1293 @@
+// 领域服务：六条主链路的唯一变更入口；状态先持久化再广播事件。
+// 身份贯穿铁律：所有业务方法的边界都是 (identity, accountId)。
+// runtime.identity / runtime.accountId 只用于界面展示「最近一次连接」，
+// 任何路由、任务、停止、清除、AI 发送都不得据此反推身份——
+// 双身份可用同一个 accountId，反推必然串号。
+import { ok, fail, isOk, isFail, errText, Abort, isAbort, isSendUnconfirmed } from './result.mjs';
+import { BrowserRuntime, platformSupportError } from './browser-runtime.mjs';
+import { Store } from './store.mjs';
+import { createIntervalTask, runWithRetry, buildQueue, selectNext, prepareMessages, renderMessage, nextIndex } from './tasks.mjs';
+import * as douyinDom from './douyin-dom.mjs';
+import * as shelfMod from './shelf.mjs';
+import { AIReplyEngine } from './ai-reply.mjs';
+import { performJump } from './popup-jump.mjs';
+import { IDENTITY, IDENTITY_DEFS, isKnownIdentity, requireIdentityDef } from './identity.mjs';
+import { createPopupGate, shouldCancelAfterDisplay, jumpIsPreempted } from './popup-schedule.mjs';
+import { LiveStatusWatcher, claimLiveTransition, clearLiveTransition, planAutoStartActions, formatOrchestrateResult, AUTO_START_TASK_LABELS } from './live-status.mjs';
+import { createObstacleGuard, OBSTACLE_SELECTORS } from './obstacle.mjs';
+import {
+  previewRedPacket as previewRedPacketOnPage,
+  performSendRedPacket,
+  isValidExpectation,
+} from './red-packet.mjs';
+
+// 依赖缝：生产默认注入真实 DOM / shelf 实现；回归可注入替身，
+// 从而让「HTTP 路由 → domain → 会话(page) → DOM 能力」整条链路可穿层断言，
+// 而不是只测孤立模块。除注入点外没有任何行为分支。
+const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: '评论监听' };
+
+// 可中断等待：红包投放里的每个 1.5s 间隔都要能被「取消」打断，否则用户点取消后仍会继续点确定
+const abortableDelay = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve(fail(Abort()));
+  const timer = setTimeout(() => resolve(ok(true)), ms);
+  signal?.addEventListener?.('abort', () => { clearTimeout(timer); resolve(fail(Abort())); }, { once: true });
+});
+
+export function defaultDeps() {
+  return {
+    connectPage: douyinDom.connectPage,
+    login: douyinDom.login,
+    getAccountName: douyinDom.getAccountName,
+    isLive: douyinDom.isLive,
+    performPopup: douyinDom.performPopup,
+    cancelPopup: douyinDom.cancelPopup,
+    fetchGoodsList: douyinDom.fetchGoodsList,
+    postComment: douyinDom.postComment,
+    startControlListener: douyinDom.startControlListener,
+    startCompassListener: douyinDom.startCompassListener,
+    listAvailable: shelfMod.listAvailable,
+    listLive: shelfMod.listLive,
+    addGoods: shelfMod.addGoods,
+    removeGoods: shelfMod.removeGoods,
+    // 红包：预览只读 / 投放不可逆。抽成依赖缝，回归可用替身断言"测试绝不触发真实投放"
+    previewRedPacket: previewRedPacketOnPage,
+    sendRedPacket: performSendRedPacket,
+  };
+}
+
+export class DouyinDomain {
+  constructor({ dataDir, logger, emit, agent, deps }) {
+    this.logger = logger || { info(){}, warn(){}, error(){} };
+    this.emit = emit || (() => {});
+    this.agent = agent || null;
+    this.deps = { ...defaultDeps(), ...(deps || {}) };
+    // 平台判定可注入：真机用 process.platform，回归里注入 darwin 才能验证提示文案
+    this.platform = (deps && deps.platform) || process.platform;
+    // AI 发送一律按「候选回复自带 bind」解析会话：绝不读全局指针
+    this.ai = new AIReplyEngine({
+      agent: this.agent,
+      logger: this.logger,
+      emit: this.emit,
+      resolveSender: (bind) => this.senderFor(bind),
+    });
+    this.store = new Store(dataDir);
+    this.runtime = new BrowserRuntime({ dataDir, logger: this.logger });
+    this.state = null;
+    this.tasks = new Map();   // key: identity::accountId:type -> task handle
+    this.stopFns = new Map(); // key: identity::accountId:type:cleanup -> cleanup fn
+    this.authControllers = new Map(); // key: identity::accountId -> AbortController
+    this.liveWatchers = new Map();    // key: identity::accountId -> LiveStatusWatcher（每会话一个）
+    this.liveTransitions = new Map(); // 开播边沿去重表
+    this.liveLastActions = new Map(); // 最近一次自动启停动作（供界面回放）
+    this.pendingRedPacket = new Map();// token -> 预览快照（一次性、不可跨身份复用）
+    this.obstacleGuards = new Map();  // page -> 遮挡守卫（有任务时轮询）
+    this.disposed = false;
+  }
+
+  async init() {
+    this.state = await this.store.load();
+    this.state.accounts ||= [];
+    this.state.configs ||= {};
+    this.state.runtime ||= { connected: false, identity: null, accountId: null, accountName: '', lastError: null, tasks: {} };
+    this.state.runtime.tasks ||= {};
+    this.state.runtime.platform = this.platform;
+    this.state.runtime.platformBlocked = platformSupportError(this.platform);
+    this.migrateConfigs();
+    // 回收恢复：绝不自动执行外部业务；任务一律 stopped，登录态保留供用户手动重连
+    for (const k of Object.keys(this.state.runtime.tasks)) this.state.runtime.tasks[k] = 'stopped';
+    // 开播基线不跨进程继承：上次会话的 confirmed 若留存，重开后的首次真实翻转会被当成"同一状态"吞掉
+    this.state.runtime.live = {};
+    // 不可逆标记**保留**（不能因为重启就当没发生过）：红包投放/作废后必须人工核查才能清除
+    if (!this.state.runtime.irreversible) this.state.runtime.irreversible = null;
+    // AI 配置回灌：只恢复配置（提示词/关键词/限频/模型），enabled 恒为 false，不自动对外
+    if (this.state.configs.ai) this.ai.applyPersisted(this.state.configs.ai);
+    // 上一次会话的错误是历史，不是本次连接错误：保留供查看但不当作当前告警
+    if (this.state.runtime.lastError) {
+      this.state.runtime.lastErrorHistory = this.state.runtime.lastError;
+      this.state.runtime.lastError = null;
+    }
+    await this.persist();
+    this.emit('state', this.snapshot());
+  }
+
+  // 旧版把账号配置按 accountId 单键存（configs['default']），无身份信息。
+  // 只有「该 accountId 恰好只对应一个已知身份」时才迁移；其余丢弃——
+  // 宁可让用户重填，也不把配置猜给另一身份。
+  migrateConfigs() {
+    const cfg = this.state.configs;
+    const moved = {};
+    for (const [k, v] of Object.entries(cfg)) {
+      if (k === 'ai' || k.includes('::')) continue;
+      const owners = [...new Set(this.state.accounts
+        .filter(a => a && a.id === k && isKnownIdentity(a.identity))
+        .map(a => a.identity))];
+      if (owners.length === 1) moved[`${owners[0]}::${k}`] = v;
+      delete cfg[k];
+    }
+    for (const [k, v] of Object.entries(moved)) cfg[k] = { ...(cfg[k] || {}), ...v };
+  }
+
+  snapshot() {
+    return {
+      runtime: { ...this.state.runtime, lastErrorHistory: this.state.runtime.lastErrorHistory || null },
+      active: { identity: this.activeIdentity(), accountId: this.state.runtime.accountId || null },
+      accounts: this.state.accounts.map(a => ({
+        id: a.id, name: a.name, platform: 'douyin',
+        identity: a.identity || null,
+        key: isKnownIdentity(a.identity) ? this.sessionKey(a.identity, a.id) : null,
+        active: a.identity === this.activeIdentity() && a.id === (this.state.runtime.accountId || null),
+      })),
+      identities: Object.keys(IDENTITY_DEFS).map(k => ({
+        key: k,
+        label: IDENTITY_DEFS[k].label,
+        fullLabel: IDENTITY_DEFS[k].fullLabel,
+        authorizeUrl: IDENTITY_DEFS[k].authorizeUrl,
+        controlUrl: IDENTITY_DEFS[k].controlUrl,
+      })),
+      configs: this.state.configs,
+      listener: { recent: (this.state.listenerState?.recent || []).slice(-30) },
+      ai: this.ai ? this.ai.snapshot() : null,
+      live: this.liveSnapshot(),
+      redPacket: this.redPacketSnapshot(),
+      shelf: { cartLimit: 200, lastReport: this.state.runtime.lastShelfReport || null },
+    };
+  }
+
+  async persist() { await this.store.write(this.state); }
+  async publish() { await this.persist(); this.emit('state', this.snapshot()); }
+
+  // ===== 身份边界 =====
+  // 会话键 = 身份 + 账号：达人/商家各自独立浏览器分区、独立任务、独立配置
+  sessionKey(identity, accountId) { return `${identity}::${accountId}`; }
+  // 任务/监听清理键沿用会话键前缀，两个身份的同名任务互不覆盖
+  taskKey(identity, accountId, type) { return `${this.sessionKey(identity, accountId)}:${type}`; }
+  key(identity, accountId, type) { return this.taskKey(identity, accountId, type); }
+  configKey(identity, accountId) { return this.sessionKey(identity, accountId); }
+  sessionOf(identity, accountId) {
+    if (!isKnownIdentity(identity)) return undefined;
+    return this.runtime.contexts.get(this.sessionKey(identity, accountId));
+  }
+  // 账号记录以 identity+accountId 为唯一键：同一 accountId 的达人/商家是两条记录
+  findAccount(identity, accountId) {
+    return this.state.accounts.find(a => a.id === accountId && a.identity === identity);
+  }
+  upsertAccount(identity, accountId, name, def) {
+    let acc = this.findAccount(identity, accountId);
+    if (!acc) {
+      acc = { id: accountId, identity, platform: 'douyin', name: '' };
+      this.state.accounts.push(acc);
+    }
+    if (name) acc.name = name;
+    if (!acc.name) acc.name = def?.fullLabel || identity;
+    acc.platform = 'douyin';
+    acc.identity = identity;
+    return acc;
+  }
+  // AI 发送端解析：只认 bind 指向的会话；会话不存在就明确失败，绝不退到别的账号
+  senderFor(bind) {
+    if (!bind || !isKnownIdentity(bind.identity) || !bind.accountId) return null;
+    const s = this.sessionOf(bind.identity, bind.accountId);
+    if (!s) return null;
+    return (content) => this.deps.postComment(s.page, content);
+  }
+
+  // ===== 运行时唯一活动身份 =====
+  // 达人与抖店商家是「当次二选一」：两类登录态和账号数据都可分别持久保存，
+  // 但同一时刻只允许一个身份在运行（一套会话、一组任务、一个 AI 绑定）。
+  activeIdentity() { return isKnownIdentity(this.state.runtime.identity) ? this.state.runtime.identity : null; }
+  activeAccountId() { return this.state.runtime.accountId || null; }
+
+  // 阻断项：正在跑的任务 + 进行中的扫码授权
+  blockersFor(identity) {
+    const out = [];
+    const prefix = `${identity}::`;
+    for (const [k, task] of this.tasks.entries()) {
+      if (k.startsWith(prefix) && task.isRunning()) out.push({ kind: 'task', type: k.slice(k.lastIndexOf(':') + 1) });
+    }
+    for (const [k] of this.authControllers) if (k.startsWith(prefix)) out.push({ kind: 'authorize' });
+    return out;
+  }
+  describeBlockers(blockers) {
+    return blockers.map(b => b.kind === 'task' ? (TASK_LABELS[b.type] || b.type) : '扫码授权').join('、');
+  }
+  async closeSessionsOf(identity) {
+    let n = 0;
+    for (const id of this.runtime.listSessions()) {
+      if (id.startsWith(`${identity}::`)) { await this.runtime.closeSession(id); n++; }
+    }
+    return n;
+  }
+  // 只保留该身份的一条会话（切换账号时用）
+  async keepOnlySession(identity, keepKey) {
+    for (const id of this.runtime.listSessions()) {
+      if (id.startsWith(`${identity}::`) && id !== keepKey) await this.runtime.closeSession(id);
+    }
+  }
+  async stopAllOfIdentity(identity) {
+    const prefix = `${identity}::`;
+    for (const [k, task] of [...this.tasks.entries()]) {
+      if (!k.startsWith(prefix)) continue;
+      try { await task.stop(); } catch {}
+      this.tasks.delete(k);
+    }
+    for (const [k, fn] of [...this.stopFns.entries()]) {
+      if (!k.startsWith(prefix)) continue;
+      try { fn(); } catch {}
+      this.stopFns.delete(k);
+    }
+  }
+
+  // 显式切换活动身份：有任务/授权时默认拒绝并说明，force 才停掉旧身份
+  async switchIdentity(identity, accountId, { force = false } = {}) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const active = this.activeIdentity();
+    if (active === identity) {
+      const accountChanged = this.state.runtime.accountId !== accountId;
+      await this.keepOnlySession(identity, this.sessionKey(identity, accountId));
+      this.state.runtime.accountId = accountId;
+      // 换账号等于换发送目标：旧账号的待确认回复一律作废
+      const discarded = accountChanged ? this.ai?.discardPending?.('account-switched') || 0 : 0;
+      await this.publish();
+      return ok({ switched: false, active: identity, accountId, already: true, discardedPending: discarded });
+    }
+    if (!active) {
+      this.state.runtime.identity = identity;
+      this.state.runtime.accountId = accountId;
+      await this.publish();
+      this.emit('identity', { from: null, to: identity, active: identity });
+      return ok({ switched: true, from: null, active: identity, accountId, stopped: [] });
+    }
+    const blockers = this.blockersFor(active);
+    if (blockers.length && !force) {
+      const msg = `当前活动身份是${IDENTITY_DEFS[active].fullLabel}，还有未结束的操作：${this.describeBlockers(blockers)}。请先停止/取消，再切换`;
+      return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers }));
+    }
+    // 清理旧身份：任务 → 授权 → 会话 → AI 绑定
+    await this.stopAllOfIdentity(active);
+    // 切换身份 = 换中控台与换账号：旧身份的探测/遮挡/红包快照一律失效，
+    // 绝不允许"切回来再发"（与 AI 候选作废同一口径）
+    this.stopAllLiveWatchers();
+    this.stopAllObstacles();
+    const discardedRedPackets = this.discardRedPackets('identity-switched');
+    for (const [k, c] of [...this.authControllers.entries()]) {
+      if (!k.startsWith(`${active}::`)) continue;
+      try { c.abort(); } catch {}
+    }
+    await this.closeSessionsOf(active);
+    if (this.ai.bind?.identity === active) { try { this.ai.stop(); } catch {} }
+    // 切换活动身份 = 换中控台：旧身份的待确认回复随切换作废并清空，
+    // 不允许「切回来再发」这种跨身份滞留（用户 2026-12-01 明确）。
+    const discardedPending = this.ai?.discardPending?.('identity-switched') || 0;
+    this.state.runtime.identity = identity;
+    this.state.runtime.accountId = accountId;
+    this.state.runtime.connected = false;
+    this.state.runtime.authorized = false;
+    this.state.runtime.accountName = '';
+    await this.publish();
+    this.emit('identity', { from: active, to: identity, active: identity, stopped: blockers, discardedPending, discardedRedPackets });
+    return ok({ switched: true, from: active, active: identity, accountId, stopped: blockers, discardedPending, discardedRedPackets });
+  }
+
+  // authorize/connect 前确保「这次操作的身份」就是活动身份
+  async ensureActive(identity, accountId) {
+    const active = this.activeIdentity();
+    if (!active || active === identity) return { ok: true };
+    const r = await this.switchIdentity(identity, accountId, { force: false });
+    if (!isOk(r)) return { ok: false, message: r.error.message };
+    return { ok: true, switched: true };
+  }
+  // 业务动作守卫：只能操作当前活动身份，绝不串到另一身份
+  assertActive(identity) {
+    const active = this.activeIdentity();
+    if (!active) {
+      return { ok: false, message: '当前没有活动身份：请先在「授权登录」选择达人（巨量百应）或抖店商家并连接中控台' };
+    }
+    if (active !== identity) {
+      return { ok: false, message: `当前活动身份是${IDENTITY_DEFS[active].fullLabel}，请先切换到${IDENTITY_DEFS[identity].fullLabel}再操作` };
+    }
+    return { ok: true };
+  }
+
+  // 清掉 runtime.tasks 里的状态键：账号被删除/断开后，界面上不该再残留它的任务
+  clearTaskStates(prefix) {
+    const tasks = this.state?.runtime?.tasks;
+    if (!tasks) return 0;
+    let n = 0;
+    for (const k of Object.keys(tasks)) {
+      if (!prefix || k.startsWith(prefix)) { delete tasks[k]; n++; }
+    }
+    return n;
+  }
+  setTaskState(identity, accountId, type, status, extra = {}) {
+    this.state.runtime.tasks[this.key(identity, accountId, type)] = status;
+    this.emit('task', { identity, accountId, type, status, ...extra });
+  }
+  failResult(message) { this.state.runtime.lastError = message; this.emit('error', { message }); return fail(new Error(message)); }
+  // 发送结果未确认：不算已发送、也不重试。带 code 让客户端能把它显示成「待人工核查」而不是成功
+  sendUnconfirmed(message) {
+    const e = new Error(message);
+    e.code = 'SEND_UNCONFIRMED';
+    this.emit('send', { unconfirmed: true, message });
+    return fail(e);
+  }
+
+  // ===== 授权登录 =====
+  async connect(identity, accountId, { headless = false } = {}) {
+    if (this.disposed) return this.failResult('服务已释放');
+    // 平台不支持时先给明确提示：不要等启动浏览器才抛「未找到 Chromium/Chrome/Edge」
+    const pe = platformSupportError(this.platform);
+    if (pe) return this.failResult(pe);
+    let def;
+    try { def = requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    // 单活动身份：切到另一身份前，旧身份不得有任务或进行中的授权
+    const gate = await this.ensureActive(identity, accountId);
+    if (!gate.ok) return this.failResult(gate.message);
+    // 同身份换账号 = 换发送目标。先停旧账号的全部任务/订阅/开播探测，
+    // 停掉绑在旧账号上的 AI 并作废旧候选；同账号重连/刷新一律不动。
+    const prevAcct = this.state.runtime.accountId;
+    const sameIdentity = this.state.runtime.identity === identity;
+    const accountChanged = Boolean(sameIdentity && prevAcct && prevAcct !== accountId);
+    if (accountChanged) {
+      await this.stopAllFor(identity, prevAcct);
+      this.stopLiveWatcherKey(this.liveKeyOf(identity, prevAcct));
+      if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === prevAcct) {
+        // 先 stop（generation++），在途生成的结果不会再落回候选
+        try { this.ai.stop(); } catch {}
+      }
+      const discardedPending = this.ai?.discardPending?.('account-switched') || 0;
+      this.emit('identity', { from: identity, to: identity, active: identity, accountChanged: true, fromAccountId: prevAcct, discardedPending });
+    }
+    const sk = this.sessionKey(identity, accountId);
+    // 连接失败后状态必须自洽：已经拆掉旧账号时，不能再显示「旧账号已连接」
+    const failConnect = async (msg) => {
+      if (accountChanged) {
+        this.state.runtime.connected = false;
+        this.state.runtime.accountId = null;
+        this.state.runtime.accountName = '';
+        this.state.runtime.authorized = false;
+        await this.publish();
+      }
+      return this.failResult(msg);
+    };
+    const r = await this.runtime.getSession(sk, { headless });
+    if (!isOk(r)) return failConnect(r.error.message);
+    const { page } = r.value;
+    // 按身份打开并校验各自中控台；跨身份地址不会被判成功
+    const guard = await this.deps.connectPage(page, undefined, { identity });
+    if (!isOk(guard)) {
+      await this.runtime.closeSession(sk);
+      return failConnect(guard.error.message);
+    }
+    // 同一身份只保留一条会话：换账号即关闭旧会话（登录态保留在磁盘）
+    await this.keepOnlySession(identity, sk);
+    const name = await this.deps.getAccountName(page, { identity });
+    const acc = this.upsertAccount(identity, accountId, name.value, def);
+    this.state.runtime.connected = true;
+    this.state.runtime.identity = identity;
+    this.state.runtime.accountId = accountId;
+    this.state.runtime.accountName = acc.name;
+    this.state.runtime.lastError = null;
+    await this.publish();
+    return ok({ identity, accountId, name: acc.name, controlUrl: def.controlUrl });
+  }
+
+  async authorize(identity, accountId, { timeoutMs } = {}) {
+    if (this.disposed) return this.failResult('服务已释放');
+    const pe = platformSupportError(this.platform);
+    if (pe) return this.failResult(pe);
+    // 身份必填：用户只选择身份，不接受技术 URL；未知身份直接拒绝，绝不猜默认
+    let def;
+    try { def = requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    // 单活动身份：切到另一身份前，旧身份不得有任务或进行中的授权
+    const gate = await this.ensureActive(identity, accountId);
+    if (!gate.ok) return this.failResult(gate.message);
+    const sk = this.sessionKey(identity, accountId);
+    if (this.authControllers.has(sk)) {
+      const cur = this.authControllers.get(sk);
+      return this.failResult(`该账号正在${cur.identityLabel || '授权'}中，请等待完成或先点「取消授权」`);
+    }
+    // 同时只允许一个授权窗口（含另一身份），避免两个登录窗口并行
+    if (this.authControllers.size > 0) {
+      return this.failResult('已有一次扫码授权在进行中，请先完成或点「取消授权」再切换身份');
+    }
+    const controller = new AbortController();
+    controller.identityLabel = def.label;
+    controller.identity = identity;
+    this.authControllers.set(sk, controller);
+    try {
+      // 授权必须可见窗口；会话按「身份+账号」独立分区，达人/商家不共用 cookie
+      const r = await this.runtime.getSession(sk, { headless: false });
+      if (!isOk(r)) return this.failResult(r.error.message);
+      this.emit('auth', {
+        identity, accountId,
+        status: 'awaiting_scan',
+        label: def.label,
+        authorizeUrl: def.authorizeUrl,
+        message: `已打开${def.fullLabel}授权窗口，请用抖音 App 扫码；本工具不读取账号密码。可随时点「取消授权」。`,
+      });
+      // 授权必须在「账号作用域」里新开标签打开登录页（等价桌面 openUrlByElement → session.newTab）：
+      // 抖店有小反爬，直接在当前中控台页 goto 登录地址会打乱登录页样式。
+      // 新标签由 runtime.newTab(sk) 创建，sk 即「身份::账号」，绝不跨账号串用 cookie。
+      const loginR = await this.deps.login(r.value.page, controller.signal, {
+        ...(timeoutMs ? { timeoutMs } : {}),
+        identity,
+        openTab: (url) => this.runtime.newTab(sk, url),
+      });
+      if (!isOk(loginR)) {
+        await this.runtime.closeSession(sk);
+        const cancelled = controller.signal.aborted;
+        const msg = cancelled ? `已取消${def.label}` : loginR.error.message;
+        this.state.runtime.lastError = msg;
+        await this.publish();
+        this.emit('auth', { identity, accountId, status: cancelled ? 'cancelled' : 'failed', label: def.label, message: msg });
+        return this.failResult(msg);
+      }
+      await this.keepOnlySession(identity, sk);
+      // 登录页已换到账号作用域新标签：会话主页面同步过去（等价 browserSession.page = newPage）。
+      // 不换的话，后面的「连接中控台 / 弹窗 / 发言」仍会操作那个已被关闭的旧页。
+      const authPage = loginR.value && typeof loginR.value === 'object' && loginR.value.page ? loginR.value.page : null;
+      if (authPage) r.value.page = authPage;
+      const name = await this.deps.getAccountName(r.value.page, { identity });
+      const acc = this.upsertAccount(identity, accountId, name.value, def);
+      // 授权成功不等于连上中控台：身份已知，但 connected 需用户再点「连接中控台」按身份校验
+      this.state.runtime.identity = identity;
+      this.state.runtime.accountId = accountId;
+      this.state.runtime.accountName = acc.name;
+      this.state.runtime.authorized = true;
+      await this.publish();
+      this.emit('auth', { identity, accountId, status: 'authorized', label: def.label, name: acc.name });
+      return ok({ identity, accountId, name: acc.name, authorizeUrl: def.authorizeUrl });
+    } finally {
+      this.authControllers.delete(sk);
+    }
+  }
+
+  // 释放时中止全部进行中的授权等待（不阻塞 dispose）
+  cancelAllAuth() {
+    for (const [, controller] of this.authControllers) { try { controller.abort(); } catch {} }
+    this.authControllers.clear();
+  }
+  // 取消进行中的扫码授权：只中止「本身份+本账号」的等待并回收其浏览器
+  async cancelAuthorize(identity, accountId) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const sk = this.sessionKey(identity, accountId);
+    const controller = this.authControllers.get(sk);
+    if (!controller) return this.failResult('当前没有进行中的授权');
+    controller.abort();
+    return ok({ identity, accountId, cancelled: true });
+  }
+  // 取消任意身份下的进行中授权（仅当用户未指明身份时的显式兜底）
+  async cancelAnyAuthorize(accountId) {
+    const keys = [...this.authControllers.keys()].filter(k => k.endsWith(`::${accountId}`));
+    if (!keys.length) return this.failResult('当前没有进行中的授权');
+    for (const k of keys) { try { this.authControllers.get(k)?.abort(); } catch {} }
+    return ok({ cancelled: keys.length });
+  }
+
+  // 断开：停止全部任务并回收全部会话（这是显式的「全部断开」，不是身份作用域操作）
+  async disconnect() {
+    // 先停开播探测，再停任务——两者都持有页面句柄，页面关掉后再停会空转
+    this.stopAllLiveWatchers();
+    await this.stopAllTasks();
+    try { this.ai?.stop?.(); } catch {}
+    try { this.ai?.discardPending?.('disconnected'); } catch {}
+    const targets = this.runtime.listSessions();
+    for (const id of targets) await this.runtime.closeSession(id);
+    this.state.runtime.connected = false;
+    this.state.runtime.identity = null;
+    this.state.runtime.accountId = null;
+    this.state.runtime.accountName = '';
+    this.state.runtime.authorized = false;
+    this.clearTaskStates('');
+    await this.publish();
+    this.emit('auth', { status: 'disconnected' });
+    return ok({ disconnected: targets.length });
+  }
+
+  // 清除：只作用于「本身份+本账号」——任务、监听、配置、账号记录、登录目录
+  async purgeAccount(identity, accountId) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const key = this.sessionKey(identity, accountId);
+    await this.stopAllFor(identity, accountId);
+    // 兜底：即使 stopAllFor 被改坏，清除也必须让该账号不再有任何轮询
+    this.stopLiveWatcherKey(key);
+    this.stopAllObstacles();
+    // AI 若绑定在该身份账号上，必须先停，避免清除后继续对外发送
+    if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === accountId) {
+      try { this.ai.stop(); } catch {}
+    }
+    const r = await this.runtime.purgeAccount(key);
+    this.state.accounts = this.state.accounts.filter(a => !(a.id === accountId && a.identity === identity));
+    delete this.state.configs[key];
+    // 该账号的任务状态一并清掉：账号已删除，界面不该再显示它的任务
+    this.clearTaskStates(`${key}:`);
+    if (this.state.runtime.identity === identity && this.state.runtime.accountId === accountId) {
+      this.state.runtime.connected = false;
+      this.state.runtime.identity = null;
+      this.state.runtime.accountId = null;
+      this.state.runtime.accountName = '';
+      this.state.runtime.authorized = false;
+    }
+    await this.publish();
+    this.emit('auth', { identity, accountId, status: 'purged' });
+    return isOk(r) ? ok({ identity, accountId, purged: true }) : r;
+  }
+
+  // 全部清除：必须由用户显式选择（scope=all），不因单身份清除而触发
+  async purgeAll() {
+    this.stopAllLiveWatchers();
+    await this.stopAllTasks();
+    try { this.ai?.stop?.(); } catch {}
+    const sessions = this.runtime.listSessions();
+    let failed = 0;
+    for (const id of sessions) {
+      const r = await this.runtime.purgeAccount(id);
+      if (!isOk(r)) failed++;
+    }
+    this.state.accounts = [];
+    this.clearTaskStates('');
+    this.state.configs = this.state.configs.ai ? { ai: this.state.configs.ai } : {};
+    this.state.runtime.connected = false;
+    this.state.runtime.identity = null;
+    this.state.runtime.accountId = null;
+    this.state.runtime.accountName = '';
+    this.state.runtime.authorized = false;
+    await this.publish();
+    this.emit('auth', { status: 'purged-all' });
+    return ok({ sessions: sessions.length, failed });
+  }
+
+  // ===== 商品讲解弹窗（与自动弹窗同一功能） =====
+  async startPopup(identity, accountId, config) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const queue = buildQueue(config);
+    if (!queue.length) return this.failResult('请至少选择一个商品');
+    const k = this.key(identity, accountId, 'popup');
+    if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
+    let index = -1, round = 0;
+    // 互斥/时序统一交给 popup-schedule（代次 + 单飞锁），domain 不再各自维护副本
+    const gate = createPopupGate();
+    const withPageLock = (fn) => gate.withLock(fn);
+    const task = createIntervalTask({
+      taskName: '商品讲解弹窗',
+      logger: this.logger,
+      getConfig: () => config,
+      execute: async (signal, cfg) => {
+        // 越过过去的执行一律跳过（点名/跳转已接手页面）
+        if (signal?.aborted) return fail(Abort());
+        const epochAtStart = gate.epoch;
+        const sel = selectNext(cfg.loopMode || 'sequential', queue, index);
+        if (!sel) return fail(new Error('商品队列为空'));
+        if (!gate.stillCurrent(epochAtStart, signal)) return ok(true); // 被点名抢占，本轮不启动
+        index = sel.index;
+        const item = sel.item;
+        const r = await runWithRetry(
+          () => withPageLock(() => this.deps.performPopup(s.page, item.id, signal)),
+          { signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
+            onRetryError: (e) => this.emit('warn', { message: `讲解失败，重试中：${e.message}` }) },
+        );
+        if (!isOk(r)) return r;
+        this.emit('popup', { identity, accountId, goodsId: item.id, goodsName: item.name, index: index + 1, total: queue.length, round, phase: 'displaying' });
+        if (item.displayMs > 0) {
+          const { sleep } = await import('./tasks.mjs');
+          try { await sleep(item.displayMs, signal); } catch { return fail(Abort()); }
+          // 收尾前必须复查：点名/跳转已接手时，绝不 cancel 正在讲解的目标
+          if (shouldCancelAfterDisplay({ epochAtStart, gate, signal, item })) {
+            await withPageLock(async () => {
+              if (!shouldCancelAfterDisplay({ epochAtStart, gate, signal, item })) return;
+              const c = await this.deps.cancelPopup(s.page, item.id, signal);
+              if (isFail(c)) this.logger.warn(`取消讲解失败：${c.error.message}`);
+            });
+          }
+        }
+        if (!gate.stillCurrent(epochAtStart, signal)) return ok(true); // 收尾被抢占，不再推进轮次
+        round++;
+        if (round % queue.length === 0) round = 0;
+        this.emit('popup', { identity, accountId, index: index + 1, total: queue.length, round, phase: 'gap' });
+        return ok(true);
+      },
+      onEvent: (e) => {
+        if (e.type === 'running') this.setTaskState(identity, accountId, 'popup', 'running');
+        if (e.type === 'stopped') {
+          this.setTaskState(identity, accountId, 'popup', 'stopped', { reason: e.reason, error: e.error });
+          // 熔断/异常停止与手动停止同等对待——没有任务就不许继续遮挡轮询
+          this.refreshObstacle(identity, accountId);
+        }
+      },
+      onStop: async () => { await this.deps.cancelPopup(s.page, queue[Math.max(0, index)]?.id).catch(() => {}); },
+    });
+    // 点名：定位用户选中序号 → 取消当前讲解（若不同）→ 对目标执行真实 performPopup
+    task.jump = async (position) => {
+      // 抢占当前轮播：递增代次使在飞轮播的收尾作废，并打断其显示期 sleep
+      const myEpoch = gate.bumpJump();
+      task.updateConfig(); // 打断在飞的 execute（abort 其 signal）
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 90000);
+      try {
+        const r = await withPageLock(() => performJump({
+          queue, position, currentIndex: index, page: s.page, signal: controller.signal,
+          performPopup: this.deps.performPopup, cancelPopup: this.deps.cancelPopup,
+          emit: this.emit, identity, accountId, logger: this.logger,
+        }));
+        if (jumpIsPreempted(myEpoch, gate)) return fail(new Error('点名被新的操作抢占，已作废'));
+        if (isOk(r)) { index = r.value.position - 1; round = 0; await this.publish(); }
+        return r;
+      } finally { clearTimeout(timer); }
+    };
+    this.tasks.set(k, task);
+    task.start();
+    // 商品讲解是遮挡弹窗最常出现的场景（「讲解录制及分发」引导就是讲着讲着弹出来的）：
+    // 它必须和其它任务一样在同一条遮挡生命周期里，否则只跑讲解时守卫永远不轮询。
+    this.refreshObstacle(identity, accountId);
+    await this.publish();
+    return ok({ started: true, total: queue.length, identity, accountId });
+  }
+  // 点名：必须真正定位到用户选中的队列商品并执行真实讲解，不能只发事件改文字
+  async jumpTo(identity, accountId, position) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const task = this.tasks.get(this.key(identity, accountId, 'popup'));
+    if (!task?.isRunning()) return this.failResult('弹窗任务未运行，请先点「开始讲解」');
+    if (typeof task.jump !== 'function') return this.failResult('当前弹窗任务不支持点名');
+    const pos = Number(position);
+    if (!Number.isInteger(pos) || pos < 1) return this.failResult('点名序号必须是正整数');
+    const r = await task.jump(pos);
+    if (!isOk(r)) return this.failResult(r.error.message);
+    this.emit('popup', { identity, accountId, phase: 'jump', ...r.value });
+    return ok(r.value);
+  }
+  async fetchGoods(identity, accountId) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const r = await this.deps.fetchGoodsList(s.page);
+    return isOk(r) ? ok(r.value) : this.failResult(r.error.message);
+  }
+
+  // ===== 自动发言 =====
+  async startAutoComment(identity, accountId, config) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const prepared = prepareMessages(config);
+    if (!isOk(prepared)) return this.failResult(prepared.error.message);
+    const k = this.key(identity, accountId, 'comment');
+    if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
+    let idx = -1;
+    const task = createIntervalTask({
+      taskName: '自动发言', logger: this.logger, getConfig: () => config,
+      execute: async (signal, cfg) => {
+        idx = nextIndex(cfg, idx);
+        const content = renderMessage(cfg.messages[idx].content, cfg.extraSpaces);
+        const r = await runWithRetry(
+          () => this.deps.postComment(s.page, content, { pinTop: cfg.messages[idx].pinTop, signal }),
+          // 未确认的结果绝不重试：重试可能把已经发出去的那条再发一遍
+          { signal, maxRetries: 3, retryDelay: 1000, logger: this.logger, shouldRetry: (e) => !isSendUnconfirmed(e) },
+        );
+        if (isOk(r)) this.emit('comment', { identity, accountId, content, index: idx + 1, total: cfg.messages.length, pinned: r.value });
+        if (isFail(r) && isSendUnconfirmed(r.error)) {
+          // 结果未确认：立刻停掉本任务（不继续发），把这条标成待人工核查，绝不当成已发送
+          this.setTaskState(identity, accountId, 'comment', 'stopped', { reason: 'unconfirmed', error: r.error.message });
+          this.emit('comment', { identity, accountId, content, unconfirmed: true, message: r.error.message });
+          try { await task.stop(); } catch {}
+          return ok({ unconfirmed: true });
+        }
+        return r;
+      },
+      onEvent: (e) => {
+        if (e.type === 'running') this.setTaskState(identity, accountId, 'comment', 'running');
+        if (e.type === 'stopped') {
+          this.setTaskState(identity, accountId, 'comment', 'stopped', { reason: e.reason, error: e.error });
+          // 熔断/异常停止后立即停遮挡轮询
+          this.refreshObstacle(identity, accountId);
+        }
+      },
+    });
+    this.tasks.set(k, task); task.start(); this.refreshObstacle(identity, accountId); await this.publish();
+    return ok({ started: true, identity, accountId });
+  }
+  async sendBatch(identity, accountId, messages, count = 1) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const list = Array.isArray(messages) ? messages.filter(m => String(m ?? '').trim()) : [messages];
+    if (!list.length) return this.failResult('请提供要发送的内容');
+    const n = Math.max(1, Math.min(100, Number(count) || 1));
+    let sent = 0;
+    for (let i = 0; i < n; i++) {
+      for (const m of list) {
+        const r = await this.deps.postComment(s.page, String(m));
+        if (isOk(r)) { sent++; continue; }
+        if (isSendUnconfirmed(r.error)) {
+          // 已确认发出去几条、这一条状态未知：如实分开报，且不再继续发后面的
+          return this.sendUnconfirmed(
+            `已确认发送 ${sent} 条；第 ${sent + 1} 条发送结果未确认（可能已发出，也可能未发出），` +
+            '请到中控台核查后再继续，后续内容未发送',
+          );
+        }
+        return this.failResult(r.error.message);
+      }
+    }
+    this.emit('comment', { identity, accountId, content: `批量发送 ${sent} 条`, index: sent, total: sent });
+    return ok({ sent, identity, accountId });
+  }
+
+  // ===== 评论监听 =====
+  async startListener(identity, accountId, config) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const k = this.key(identity, accountId, 'listener');
+    if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
+    const source = config.source || 'control';
+    const cleanupKey = `${k}:cleanup`;
+    let stopFn;
+    if (source === 'compass') {
+      const r = await this.deps.startCompassListener(s.page, s.context, c => this.onComment(identity, accountId, c), (lvl, msg) => this.emit('warn', { message: msg }));
+      if (!isOk(r)) return this.failResult(r.error.message);
+      const handle = r.value;
+      stopFn = () => { try { handle?.stop?.(); } catch {} };
+    } else {
+      // 中控台监听返回的是「解绑函数」本身，不是 { stop } 对象：
+      // 旧代码统一按 .stop?.() 调用，导致 response 监听从未解绑（真实泄漏）。
+      const ret = this.deps.startControlListener(s.page, c => this.onComment(identity, accountId, c), (lvl, msg) => this.emit('warn', { message: msg }));
+      stopFn = typeof ret === 'function'
+        ? () => { try { ret(); } catch {} }
+        : () => { try { ret?.stop?.(); } catch {} };
+    }
+    this.stopFns.set(cleanupKey, stopFn);
+    const task = createIntervalTask({
+      taskName: '评论监听', logger: this.logger, getConfig: () => config,
+      execute: async (signal) => {
+        // 监听器在 response 事件上工作；这里保持任务态并检查页面存活
+        if (!s.page || s.page.isClosed()) return fail(new Error('监听页面已关闭'));
+        await new Promise(r => setTimeout(r, 3000));
+        return ok(true);
+      },
+      onEvent: (e) => {
+        if (e.type === 'running') this.setTaskState(identity, accountId, 'listener', 'running', { source });
+        if (e.type === 'stopped') {
+          this.setTaskState(identity, accountId, 'listener', 'stopped', { reason: e.reason, error: e.error });
+          // 监听异常停止同样收掉遮挡轮询
+          this.refreshObstacle(identity, accountId);
+        }
+      },
+      onStop: async () => { const fn = this.stopFns.get(cleanupKey); if (fn) { fn(); this.stopFns.delete(cleanupKey); } },
+    });
+    this.tasks.set(k, task); task.start(); this.refreshObstacle(identity, accountId); await this.publish();
+    return ok({ started: true, source, identity, accountId });
+  }
+  onComment(identity, accountId, comment) {
+    // AI 闭环：评论带着「来源身份+账号」进入，AI 只处理绑定到同一路中控台的评论
+    void this.ai?.onComment?.(comment, { identity, accountId })
+      .catch?.(e => this.logger.warn('AI 回复流程异常：' + (e?.message || String(e))));
+    const list = this.state.listenerState ||= { recent: [] };
+    list.recent ||= [];
+    list.recent.push({ ...comment, identity, accountId });
+    if (list.recent.length > 50) list.recent = list.recent.slice(-50);
+    this.emit('comment', { identity, accountId, ...comment });
+    this.persist().catch(() => {});
+  }
+  // 手动回复：必须显式身份，绝不按 accountId 反推
+  async reply(identity, accountId, content) {
+    return this.sendBatch(identity, accountId, [content], 1);
+  }
+
+  // ===== 商品自动上车/上下架（与商品讲解弹窗分开）=====
+  async shelfListAvailable(identity, accountId) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const r = await this.deps.listAvailable(s.page);
+    return isOk(r) ? ok({ items: r.value }) : this.failResult(r.error.message);
+  }
+  async shelfListLive(identity, accountId) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    const r = await this.deps.listLive(s.page);
+    return isOk(r) ? ok({ items: r.value }) : this.failResult(r.error.message);
+  }
+  async shelfAdd(identity, accountId, ids) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    if (!Array.isArray(ids) || ids.length === 0) return this.failResult('请提供要加车的商品链接或款号');
+    const r = await this.deps.addGoods(s.page, ids.map(String));
+    if (!isOk(r)) return this.failResult(r.error.message);
+    this.state.runtime.lastShelfReport = r.value;
+    await this.publish();
+    this.emit('shelf', { identity, accountId, phase: 'added', report: r.value });
+    return ok(r.value);
+  }
+  async shelfRemove(identity, accountId, ids) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号');
+    if (!Array.isArray(ids) || ids.length === 0) return this.failResult('请提供要移出的商品 ID');
+    // 仅由 Client 二次确认后显式调用一次；点击后一律回查车内商品
+    const r = await this.deps.removeGoods(s.page, ids, { logger: this.logger });
+    if (!isOk(r)) return this.failResult(r.error.message);
+    this.state.runtime.lastShelfReport = r.value;
+    await this.publish();
+    this.emit('shelf', { identity, accountId, phase: 'removed', report: r.value });
+    return ok(r.value);
+  }
+
+  // ===== AI 自动回复（内置订阅 Agent 优先）=====
+  async persistAi() {
+    const snap = this.ai.snapshot();
+    this.state.configs = { ...this.state.configs, ai: {
+      enabled: snap.enabled, autoSend: snap.autoSend, model: snap.model, prompt: snap.prompt,
+      triggerKeywords: snap.triggerKeywords, excludeKeywords: snap.excludeKeywords,
+      perMinute: snap.perMinute, maxConcurrent: snap.maxConcurrent,
+      bind: this.ai.bind || null,
+    } };
+    await this.publish();
+    this.emit('ai-config', { config: snap });
+  }
+  async aiSetConfig(patch) {
+    try { this.ai.setConfig(patch || {}); }
+    catch (e) { return this.failResult(e?.message || 'AI 配置无效'); }
+    await this.persistAi();
+    return ok(this.ai.snapshot());
+  }
+  // 独立启动：必须绑定到一条已连接的中控台，AI 只对该身份+账号的评论生效
+  async aiStart(identity, accountId) {
+    let def;
+    try { def = requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult(`请先连接${def.fullLabel}中控台，再启动 AI 回复`);
+    this.ai.start({ identity, accountId });
+    await this.persistAi();
+    return ok(this.ai.snapshot());
+  }
+  async aiStop() {
+    this.ai.stop();
+    await this.persistAi();
+    return ok(this.ai.snapshot());
+  }
+  // 确认发送：按候选回复自带的身份+账号解析会话，绝不使用当前绑定或全局指针
+  async aiConfirm(id) {
+    const r = await this.ai.confirm(String(id));
+    return isOk(r) ? ok(r.value) : this.failResult(r.error.message);
+  }
+  async aiReject(id) { this.ai.reject(String(id)); return ok(true); }
+  async aiModels() {
+    if (!this.agent || typeof this.agent.models !== 'function') return fail(new Error('当前 Host 未提供模型目录'));
+    try { const m = await this.agent.models(); return ok(m); } catch (e) { return this.failResult(e?.message || '读取模型目录失败'); }
+  }
+
+  // ===== 开播状态探测 + 开播/下播自动启停 =====
+  // 移植 LiveStatusWatcher + AutoStartService 的语义：
+  //   - 探测只读（isLive 看直播标签），不产生任何对外业务动作；
+  //   - 边沿经三层去抖确认后才编排一次，同一状态重复上报被去重表拦下；
+  //   - 编排调用的是用户已保存的任务配置，未保存就不启动并如实记为失败。
+  liveConfigOf(identity, accountId) {
+    const cfg = this.state.configs[this.configKey(identity, accountId)] || {};
+    const a = cfg.autoStart || {};
+    return {
+      enabled: a.enabled === true,
+      autoMessage: a.autoMessage === true,
+      autoPopup: a.autoPopup === true,
+      autoReply: a.autoReply === true,
+      replySource: a.replySource === 'compass' ? 'compass' : 'control',
+    };
+  }
+  liveKeyOf(identity, accountId) { return this.sessionKey(identity, accountId); }
+  liveSnapshot() {
+    const identity = this.activeIdentity();
+    const accountId = this.activeAccountId();
+    const key = identity && accountId ? this.liveKeyOf(identity, accountId) : null;
+    const watcher = key ? this.liveWatchers.get(key) : null;
+    const st = watcher ? watcher.stateOf(key) : { watching: false, confirmed: null, cooldownUntil: 0, lastEdge: null };
+    return {
+      key,
+      watching: Boolean(st.watching),
+      confirmed: st.confirmed,
+      cooldownRemainingMs: Math.max(0, (st.cooldownUntil || 0) - Date.now()),
+      lastEdge: st.lastEdge || null,
+      lastAction: key ? (this.liveLastActions.get(key) || null) : null,
+      config: identity && accountId ? this.liveConfigOf(identity, accountId) : null,
+    };
+  }
+  redPacketSnapshot() {
+    const list = [];
+    for (const [token, item] of this.pendingRedPacket) {
+      list.push({ token, identity: item.identity, accountId: item.accountId, expectation: item.expectation, at: item.at });
+    }
+    return {
+      pending: list,
+      // 不可逆标记：投放/作废一旦发生就置位，直到用户人工核查后显式清除
+      irreversible: this.state.runtime.irreversible || null,
+    };
+  }
+  liveWatcherFor(identity, accountId) {
+    const key = this.liveKeyOf(identity, accountId);
+    let w = this.liveWatchers.get(key);
+    if (!w) {
+      w = new LiveStatusWatcher({
+        // 每次探测现取会话页面：换页/重连后页面对象会变，缓存旧页会把状态读成"下播"
+        isLive: (page) => this.deps.isLive(page),
+        getPage: () => this.sessionOf(identity, accountId)?.page || null,
+        emit: (type, payload) => this.emit(type, payload),
+        logger: this.logger,
+        onEdge: (k, live, meta) => { void this.handleLiveEdge(k, live, meta); },
+      });
+      this.liveWatchers.set(key, w);
+    }
+    return w;
+  }
+  async setAutoStartConfig(identity, accountId, patch) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const next = { ...this.liveConfigOf(identity, accountId), ...(patch || {}) };
+    const saved = await this.saveConfig(identity, accountId, { autoStart: next });
+    if (!isOk(saved)) return saved;
+    return ok(next);
+  }
+  async startLiveWatch(identity, accountId, patch) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s) return this.failResult('请先连接/授权抖音账号，再开启开播探测');
+    if (patch && Object.keys(patch).length) {
+      const r = await this.setAutoStartConfig(identity, accountId, patch);
+      if (!isOk(r)) return r;
+    }
+    const key = this.liveKeyOf(identity, accountId);
+    const w = this.liveWatcherFor(identity, accountId);
+    w.watch(key, { watch: true });
+    this.state.runtime.live ||= {};
+    this.state.runtime.live[key] = { watch: true, at: Date.now() };
+    await this.publish();
+    this.emit('live', { identity, accountId, watching: true });
+    return ok({ watching: true, config: this.liveConfigOf(identity, accountId) });
+  }
+  async stopLiveWatch(identity, accountId) {
+    const key = this.liveKeyOf(identity, accountId);
+    const w = this.liveWatchers.get(key);
+    if (w) w.stop(key);
+    this.liveWatchers.delete(key);
+    // 停止探测同时清掉去重值：再次开启后的首个同状态边沿应被当作全新转换
+    clearLiveTransition(this.liveTransitions, key);
+    if (this.state.runtime.live) delete this.state.runtime.live[key];
+    await this.publish();
+    this.emit('live', { identity, accountId, watching: false });
+    return ok({ watching: false });
+  }
+  // 开播/下播边沿 → 一次编排（去重后）
+  async handleLiveEdge(key, live, meta) {
+    const idx = key.indexOf('::');
+    if (idx <= 0) return null;
+    const identity = key.slice(0, idx);
+    const accountId = key.slice(idx + 2);
+    if (!isKnownIdentity(identity)) return null;
+    // 只编排活动身份：切换身份时旧身份的监听已被停掉，这里再兜一层
+    if (this.activeIdentity() !== identity) return null;
+    if (!claimLiveTransition(this.liveTransitions, key, live)) return null;
+    const cfg = this.liveConfigOf(identity, accountId);
+    const plans = planAutoStartActions(cfg, live);
+    if (!plans.length) return null;
+
+    const failed = [];
+    const savedCfg = this.state.configs[this.configKey(identity, accountId)] || {};
+    for (const plan of plans) {
+      const label = AUTO_START_TASK_LABELS[plan.type] || plan.type;
+      try {
+        if (live) {
+          let r;
+          if (plan.type === 'popup') {
+            if (!savedCfg.popup) { failed.push(label + '（未保存配置）'); continue; }
+            r = await this.startPopup(identity, accountId, savedCfg.popup);
+          } else if (plan.type === 'comment') {
+            if (!savedCfg.comment) { failed.push(label + '（未保存配置）'); continue; }
+            r = await this.startAutoComment(identity, accountId, savedCfg.comment);
+          } else {
+            r = await this.startListener(identity, accountId, plan.config || { source: cfg.replySource });
+          }
+          if (!isOk(r)) failed.push(label);
+        } else {
+          await this.stopTask(identity, accountId, plan.type);
+        }
+      } catch (e) {
+        failed.push(label);
+        this.logger.error('开播自动' + (live ? '启动' : '停止') + '「' + label + '」异常：' + (e?.message || String(e)));
+      }
+    }
+    const account = this.findAccount(identity, accountId);
+    const action = {
+      live,
+      baseline: Boolean(meta && meta.baseline),
+      taskTypes: plans.map(x => x.type),
+      failed,
+      at: Date.now(),
+      text: formatOrchestrateResult(account?.name || accountId, live, failed),
+    };
+    this.liveLastActions.set(key, action);
+    this.emit('live', { identity, accountId, watching: true, edge: live ? 'live-started' : 'live-ended', action });
+    return action;
+  }
+
+  // ===== 红包 / 福袋投放（不可逆业务动作）=====
+  // 两条铁律：
+  //   1. 预览只读，金额读不到就不许投放；
+  //   2. 投放必须用「本次预览」发出的一次性 token，且最近发生过不可逆操作时一律拒绝重试。
+  async previewRedPacket(identity, accountId) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    const s = this.sessionOf(identity, accountId);
+    if (!s || !s.page) return this.failResult('请先连接抖音中控台，再预览红包');
+    if (this.state.runtime.irreversible) {
+      return this.failResult('上一次红包操作已发生不可逆动作（作废或投放），请先到中控台人工核查当前红包状态，再点「我已核查」清除标记');
+    }
+    const r = await this.deps.previewRedPacket(s.page, { sleep: abortableDelay });
+    if (!isOk(r)) return this.failResult(r.error.message);
+    const preview = r.value || {};
+    if (!isValidExpectation({ identity: preview.identity, amount: preview.amount, count: preview.count })) {
+      return this.failResult('预览到的红包金额/身份不可用（金额未读到或为 0）：为避免误投放，本工具不允许确认');
+    }
+    const token = 'rp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    this.pendingRedPacket.set(token, {
+      identity, accountId, at: Date.now(),
+      expectation: { identity: preview.identity, amount: preview.amount, count: preview.count ?? null },
+    });
+    await this.publish();
+    return ok({ token, ...preview });
+  }
+  async sendRedPacket(identity, accountId, { token, duration, confirm } = {}) {
+    try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    if (confirm !== true) return this.failResult('投放红包不可撤回，必须显式确认后再提交');
+    if (this.state.runtime.irreversible) {
+      return this.failResult('上一次红包操作已发生不可逆动作，请先人工核查并点「我已核查」清除标记，再重新预览投放');
+    }
+    const pending = this.pendingRedPacket.get(String(token || ''));
+    if (!pending) return this.failResult('预览已失效：请重新预览并在预览结果上确认投放');
+    // 一次性：无论成功失败先消费，避免用同一份快照反复提交
+    this.pendingRedPacket.delete(String(token));
+    if (pending.identity !== identity || pending.accountId !== accountId) {
+      return this.failResult('预览与当前身份/账号不一致，已作废；请重新预览');
+    }
+    const s = this.sessionOf(identity, accountId);
+    if (!s || !s.page) return this.failResult('请先连接抖音中控台，再投放红包');
+
+    let irreversible = false;
+    const res = await this.deps.sendRedPacket(s.page, {
+      duration: String(duration || ''),
+      expectation: pending.expectation,
+      sleep: abortableDelay,
+      onIrreversible: () => {
+        irreversible = true;
+        // 不可逆事实必须立刻落盘：后续即使任务被取消也要留下"需要人工核查"
+        this.state.runtime.irreversible = {
+          kind: 'red-packet', at: Date.now(), identity, accountId,
+          expectation: pending.expectation,
+        };
+        this.emit('red-packet', { identity, accountId, irreversible: true, expectation: pending.expectation });
+        void this.publish().catch(() => {});
+      },
+    });
+    await this.publish();
+    if (!isOk(res)) {
+      // 模块层在提交点上已给出"不可逆需人工核查"的准确表述：不重复追加，
+      // 但仍以本地回调状态兜底（防止未来模块漏报时 domain 侧把它说成普通失败）
+      const msg = irreversible && !/不可逆/.test(res.error.message)
+        ? res.error.message + '（已发生不可逆操作：作废或投放已提交，请到中控台人工核查红包状态）'
+        : res.error.message;
+      return this.failResult(msg);
+    }
+    return ok({ ...(res.value || {}), irreversible });
+  }
+  // 人工核查后清除不可逆标记（唯一清除入口，必须由用户显式调用并指明身份）。
+  //
+  // 为什么必须带身份：达人与抖店商家共用同一个 state 文件，标记却是「某个账号的红包
+  // 刚被作废/投放」这一具体事实。若不带身份就能清，B 身份可以一键抹掉 A 身份的警告，
+  // A 再预览时就会以为"没人被阻断"——这正是跨身份串号。
+  // 兼容旧状态：早期状态里可能没有 identity 字段，此时按"当前活动身份"认定归属，
+  // 仍要求调用方显式给出身份，绝不做无身份清除。
+  async clearIrreversible(identity) {
+    // 先自己判一次，给用户可读的提示；不要让 requireIdentityDef 的
+    // "未知身份：undefined（只接受 talent / merchant）" 这种内部措辞直接暴露到界面
+    if (!isKnownIdentity(identity)) {
+      return this.failResult('请先选择身份（达人（巨量百应）或抖店商家）后再清除不可逆标记：标记属于具体身份，不能用另一个身份清除');
+    }
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const flag = this.state.runtime.irreversible;
+    if (!flag) return ok({ cleared: false, reason: 'none' });
+    const owner = isKnownIdentity(flag.identity) ? flag.identity : this.activeIdentity();
+    if (owner && owner !== identity) {
+      return this.failResult('当前不可逆标记属于' + IDENTITY_DEFS[owner].fullLabel + '：请切换回该身份、人工核查后再清除，不能用另一身份清掉它的警告');
+    }
+    this.state.runtime.irreversible = null;
+    await this.publish();
+    return ok({ cleared: true, owner: owner || identity });
+  }
+  discardRedPackets(reason) {
+    const n = this.pendingRedPacket.size;
+    this.pendingRedPacket.clear();
+    if (n) this.emit('red-packet', { discarded: n, reason: reason || 'discarded' });
+    return n;
+  }
+
+  // ===== 弹窗遮挡守卫（讲解录制引导）=====
+  // 只在「该会话有任务在跑」时轮询；无任务立即停，绝不在空闲页面乱点。
+  obstacleGuardFor(page) {
+    if (!page) return null;
+    let g = this.obstacleGuards.get(page);
+    if (!g) {
+      g = createObstacleGuard(page, [OBSTACLE_SELECTORS.RECORDING_GUIDE], {
+        logger: {
+          debug: (m) => this.logger.info?.(m),
+          info: (m) => this.logger.info?.(m),
+          warn: (m) => this.logger.warn?.(m),
+        },
+      });
+      this.obstacleGuards.set(page, g);
+    }
+    return g;
+  }
+  refreshObstacle(identity, accountId) {
+    const s = this.sessionOf(identity, accountId);
+    if (!s || !s.page) return;
+    const prefix = this.sessionKey(identity, accountId) + ':';
+    const running = [...this.tasks.entries()].some(([k, t]) => k.startsWith(prefix) && t.isRunning());
+    const g = this.obstacleGuardFor(s.page);
+    if (!g) return;
+    if (running) g.startPolling(() => this.sessionOf(identity, accountId)?.page || null);
+    else g.stop();
+  }
+  stopAllObstacles() {
+    for (const g of this.obstacleGuards.values()) { try { g.stop(); } catch {} }
+    this.obstacleGuards.clear();
+  }
+
+  // ===== 通用停止 / 清理 =====
+  // 停止必须显式给身份：缺身份一律拒绝，绝不按 accountId 猜归属
+  async stopTask(identity, accountId, type) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const KNOWN_TASK_TYPES = ['popup', 'comment', 'listener'];
+    if (!type) return this.failResult('请指定要停止的任务类型');
+    if (!KNOWN_TASK_TYPES.includes(type)) return this.failResult(`未知的任务类型：${String(type)}（只支持 popup / comment / listener）`);
+    const k = this.key(identity, accountId, type);
+    let found = false;
+    const task = this.tasks.get(k);
+    if (task) { await task.stop(); this.tasks.delete(k); found = true; }
+    const cleanupKey = `${k}:cleanup`;
+    const cleanup = this.stopFns.get(cleanupKey);
+    if (cleanup) { try { cleanup(); } catch {} this.stopFns.delete(cleanupKey); found = true; }
+    this.setTaskState(identity, accountId, type, 'stopped', { reason: 'manual' });
+    // 任务全停后立刻停止遮挡轮询：空闲页面不许继续点击
+    this.refreshObstacle(identity, accountId);
+    await this.publish();
+    return ok({ identity, accountId, type, found });
+  }
+  // 只停「本身份+本账号」的任务、订阅与开播探测
+  async stopAllFor(identity, accountId) {
+    const prefix = `${this.sessionKey(identity, accountId)}:`;
+    for (const [k, task] of [...this.tasks.entries()]) {
+      if (!k.startsWith(prefix)) continue;
+      try { await task.stop(); } catch {}
+      this.tasks.delete(k);
+    }
+    for (const [k, fn] of [...this.stopFns.entries()]) {
+      if (!k.startsWith(prefix)) continue;
+      try { fn(); } catch {}
+      this.stopFns.delete(k);
+    }
+    // 任务停了但探测器还在每 30 秒读状态，等于没停干净：一并停掉
+    this.stopLiveWatcherKey(this.sessionKey(identity, accountId));
+    // 无任务后遮挡轮询必须立即停，不能留在空闲页面上继续点
+    this.refreshObstacle(identity, accountId);
+  }
+  // 停全部（断开 / 全部清除 / dispose 用）
+  async stopAllTasks() {
+    for (const [k, task] of [...this.tasks.entries()]) { try { await task.stop(); } catch {} this.tasks.delete(k); }
+    for (const [k, fn] of [...this.stopFns.entries()]) { try { fn(); } catch {} this.stopFns.delete(k); }
+    // 任务全停 = 不再需要遮挡轮询；同时作废未使用的红包预览
+    this.stopAllObstacles();
+    this.discardRedPackets('tasks-stopped');
+  }
+  // 停单个「身份::账号」的开播探测（断开/清除/换账号/停任务都要收干净）
+  // 只 delete 引用不够：必须 stop(key) 让定时器真的停，再清去重表、最近动作与持久化记录，
+  // 否则重连后 watcher 会凭旧记录自己恢复轮询 —— 等于绕过用户重新点「开始探测」
+  stopLiveWatcherKey(key) {
+    if (!key) return false;
+    const w = this.liveWatchers.get(key);
+    if (w) { try { w.stop(key); } catch {} }
+    this.liveWatchers.delete(key);
+    clearLiveTransition(this.liveTransitions, key);
+    this.liveLastActions.delete(key);
+    if (this.state?.runtime?.live) delete this.state.runtime.live[key];
+    return Boolean(w);
+  }
+  // 停开播监听：切身份/断开/全部清除时必须调用，否则定时器会对着已关闭的页面空转
+  stopAllLiveWatchers() {
+    for (const [, w] of this.liveWatchers) { try { w.stopAll(); } catch {} }
+    this.liveWatchers.clear();
+    this.liveTransitions.clear();
+    this.liveLastActions.clear();
+    this.state.runtime.live = {};
+  }
+  // 配置按「身份::账号」存并合并：启动弹窗不再抹掉同账号的发言配置
+  async saveConfig(identity, accountId, config) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const key = this.configKey(identity, accountId);
+    this.state.configs[key] = { ...(this.state.configs[key] || {}), ...(config || {}) };
+    await this.publish();
+    return ok(true);
+  }
+  async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    // 探测器/遮挡轮询/红包快照必须最先停：它们都持有页面句柄，页面关掉后再停会空转或报错
+    try { this.stopAllLiveWatchers(); } catch {}
+    try { this.stopAllObstacles(); } catch {}
+    try { this.discardRedPackets('disposed'); } catch {}
+    // 先停全部任务与订阅（含 response 监听、WS），再关浏览器进程
+    for (const [k, task] of [...this.tasks.entries()]) { try { await task.stop(); } catch {} }
+    this.tasks.clear();
+    for (const fn of this.stopFns.values()) { try { fn(); } catch {} }
+    this.stopFns.clear();
+    try { this.ai?.stop?.(); } catch {}
+    try { await this.persist(); } catch {}
+    await this.runtime.dispose();
+    this.logger.info('领域服务已释放');
+  }
+}
