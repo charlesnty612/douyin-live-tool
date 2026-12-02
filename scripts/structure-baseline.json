@@ -3,7 +3,7 @@
   "branch": "fix/code-review-round2-2026-12-02",
   "commit": "b6f61c9",
   "maxLines": {
-    "miniapp/node/lib/domain.mjs": 667,
+    "miniapp/node/lib/domain.mjs": 612,
     "miniapp/client/app.js": 1398
   },
   "serviceMaxLines": 700

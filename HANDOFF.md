@@ -33,5 +33,12 @@
 - 测试取法变更 1 处：`code-review-round2.test.mjs` 第 285 行 domSrc 取法由单读 domain.mjs 改为拼接 domain.mjs + services/red-packet.mjs；P1-3 断言文本与语义未改。（P1-4 aiSetConfig 将在第四步-a 拼 ai 服务时同样处理。）
 - 基线随步收紧：domain.mjs 834 → 667 实测值。结构门禁 PASS；全量 35/1086/0/0。
 
+## 第四步-a（搬 ai 到 services）— 已完成
+- 新增 `services/ai.mjs`(68)，纯搬迁：7 个方法 persistAi / aiSetConfig / aiStart / aiStop / aiConfirm / aiReject / aiModels，函数体逐字取自 domain，install 装回实例，调用方零改动。
+- `domain.mjs`：667 → 612 行（净减 55）；`app.js` 1398 未动。
+- 关于 logs/stats 的取证结论：全仓扫描（排除 vendor）+ server.mjs 路由清单确认——domain.mjs 与 node/lib 中**没有**任何名为 log/stats/getStats 的领域方法，也没有 `/api/logs`、`/api/stats` 路由；「logs/stats」只存在于客户端（app.js 的 runlog 运行日志面板 + AI stats 展示 + 状态栏计数）。因此 node 侧无「logs/stats 方法」可搬，该能力将在第四步-b 前端拆分时落成 `client/views/` 下的日志/统计视图模块。这一步是方案措辞与代码事实的对齐，不是跳过。
+- 测试取法变更 1 处：`code-review-round2.test.mjs` domSrc 拼接再加 services/ai.mjs；P1-4 断言文本与语义未改。
+- 基线随步收紧：domain.mjs 667 → 612 实测值。结构门禁 PASS；全量 35/1086/0/0。
+
 ## 后续步骤
-第四步搬 ai 与 logs/stats，domain 退成门面；前端拆 api.mjs 与 views/。
+第四步-b：前端拆 app.js 成 api.mjs + views/ + 瘦入口，下调 app.js 基线并登记新文件单文件上限。
