@@ -25,7 +25,7 @@ body{margin:0;background:linear-gradient(180deg,var(--bg-grad-a) 0%,var(--bg-gra
 .skip{position:absolute;left:-9999px;top:0;padding:8px 12px;background:var(--card);border:1px solid var(--brand);color:var(--brand);z-index:100}
 .skip:focus{left:8px;top:8px}
 
-/* ---- 桌面式外壳：240px 侧栏 + 右侧工作区 ---- */
+/* ---- 宽屏侧栏外壳：240px 侧栏 + 右侧工作区 ---- */
 .app{display:grid;grid-template-columns:240px minmax(0,1fr);height:100vh;overflow:hidden}
 .side-nav{position:sticky;top:0;align-self:start;height:100vh;display:flex;flex-direction:column;gap:14px;padding:16px 12px;background:linear-gradient(180deg,var(--side-a),var(--side-b));border-right:1px solid var(--line);color:var(--side-fg);overflow:auto}
 .brand{display:flex;align-items:center;gap:10px;padding:2px 6px 10px}

@@ -87,17 +87,17 @@ check('SSE 作废分支调用 clearAiPending', /discarded-pending[\s\S]{0,220}cl
 check('SSE 作废分支调用 aiDiscardNotice', /discarded-pending[\s\S]{0,260}aiDiscardNotice\(/.test(js));
 check('作废文案带条数', /已作废\s*\$\{n\}\s*条待确认回复/.test(js), 'notice text template');
 
-// 本轮改版（桌面式侧栏）：7 个顶级入口，评论监听并入「自动回复」，开播自动启停归「系统」
+// 侧栏改版：7 个顶级入口，评论监听并入「自动回复」，开播自动启停归「系统」
 const NAV = ['auth', 'popup', 'comment', 'shelf', 'ai', 'redpacket', 'live'];
 const navTabs = [...html.matchAll(/data-tab="([^"]+)"/g)].map(m => m[1]);
 check('侧栏入口恰好 7 个', navTabs.length === 7, navTabs);
-check('侧栏入口与顺序符合桌面映射', navTabs.join(',') === NAV.join(','), navTabs);
+check('侧栏入口与顺序符合中控台映射', navTabs.join(',') === NAV.join(','), navTabs);
 check('评论监听不再是顶级入口', !navTabs.includes('listener'));
 check('评论监听并入自动回复面板', /data-panel="ai"[\s\S]*id="listener-source"/.test(html) && !/data-panel="listener"/.test(html));
 check('侧栏有品牌与分组标签', /class="side-nav"/.test(html) && /工作台/.test(html) && /直播自动化/.test(html) && /增长工具/.test(html) && /系统/.test(html));
 check('入口带图标与运行指示点', (html.match(/class="ico"/g) || []).length === 7 && (html.match(/class="dot"/g) || []).length === 7);
 for (const term of ['打开中控台', '自动弹窗', '自动发言', '自动上车', '自动回复', '一键发红包', '开播自动启停']) {
-  check('桌面术语出现：' + term, html.includes(term));
+  check('中控台术语出现：' + term, html.includes(term));
 }
 check('页面标题为 h1.page-title', (html.match(/class="page-title"/g) || []).length === 7);
 check('面板采用竖排卡片', (html.match(/class="card"/g) || []).length >= 14);

@@ -1,5 +1,5 @@
 // 双身份（达人 / 抖店商家）参数唯一来源。
-// 各身份的域与页面地址与线上页面逐字对齐：
+// 各身份的域与页面地址与线上页面一致：
 //   达人  → 巨量百应（buyin）授权页与中控台
 //   商家  → 抖店（fxg）授权页与中控台
 // 两身份的域、登录页、中控台、登录态元素、账号名元素均不同，禁止互相顶替。
@@ -12,7 +12,7 @@ export const IDENTITY_DEFS = Object.freeze({
     key: 'talent',
     label: '达人授权',
     fullLabel: '达人（巨量百应）',
-    // 用户指定的确切授权地址；与原仓库 shared/platformUrls.ts:30 一致
+    // 用户指定的确切授权地址
     authorizeUrl: 'https://buyin.jinritemai.com/mpa/account/login?log_out=1&type=24',
     controlUrl: 'https://buyin.jinritemai.com/dashboard/live/control',
     // 登录页域与路径特征（用于识别“达人是否落到 fxg 商家链”）
@@ -20,7 +20,7 @@ export const IDENTITY_DEFS = Object.freeze({
     loginPathPrefix: '/mpa/account/login',
     controlHost: 'buyin.jinritemai.com',
     controlPathPrefix: '/dashboard/live/control',
-    // buyin/constant.ts:12-14
+    // 达人侧的登录态与账号名元素
     selectors: {
       LOGGED_IN: '[class^="header"]',
       IN_LIVE_CONTROL: '[class^="goodsPanel"]',
@@ -42,7 +42,7 @@ export const IDENTITY_DEFS = Object.freeze({
     loginPathPrefix: '/login/common',
     controlHost: 'fxg.jinritemai.com',
     controlPathPrefix: '/ffa/buyin/dashboard/live/control',
-    // douyin/constant.ts:12-14
+    // 商家侧的登录态与账号名元素
     selectors: {
       LOGGED_IN: '[class^="index_userName"]',
       IN_LIVE_CONTROL: '[class^="goodsPanel"]',
@@ -107,10 +107,12 @@ export function isControlUrlFor(identity, url) {
   const def = requireIdentityDef(identity);
   if (typeof url !== 'string' || !url) return false;
   if (def.loginUrlRegex.test(url)) return false;
-  if (RISK_OR_ERROR_PATH_PATTERN.test(url)) return false;
   let parsed;
   try { parsed = new URL(url); } catch { return false; }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  // 风控/错误词只对 pathname 判定：中控台 URL 的 query 里常带 login_status、error_code=0
+  // 这类正常字段，对整串匹配会把已经进中控台的页面误杀成「未连接」。
+  if (RISK_OR_ERROR_PATH_PATTERN.test(parsed.pathname)) return false;
   if (parsed.host !== def.controlHost) return false;
   return parsed.pathname.startsWith(def.controlPathPrefix);
 }

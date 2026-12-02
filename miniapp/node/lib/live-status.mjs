@@ -1,7 +1,6 @@
-// 开播状态探测与自动启停：移植自 shared/liveStatusDebounce.ts + shared/autoStart.ts
-// + shared/autoStartPlan.ts + electron/main/services/LiveStatusWatcher.ts + AutoStartService.ts
+// 开播状态探测与自动启停：连续读数去抖 + 冷却窗口 + 边沿编排。
 //
-// 三层去抖（与桌面同一口径）：
+// 三层去抖：
 //   1. 连续 stableCount(=3) 次一致读数且与已确认状态不同才翻转；
 //   2. 翻转后进入 cooldownMs(=30s) 冷却，期间忽略一切翻转（含反向）；
 //   3. 页面不可用（关闭 / 重载中 / DOM 未就绪）视为读数无效：既不计数也不当作下播，
@@ -88,7 +87,7 @@ export function planAutoStartActions(config, live) {
   const out = [];
   if (cfg.autoMessage) out.push({ type: 'comment' });
   if (cfg.autoPopup) out.push({ type: 'popup' });
-  // 停止不需要配置：只有开播才带上监听来源（与桌面 planAutoStartActions 一致）
+  // 停止不需要配置：只有开播才带上监听来源
   if (cfg.autoReply) {
     out.push(live
       ? { type: 'listener', config: { source: cfg.replySource === 'compass' ? 'compass' : 'control' } }
@@ -109,6 +108,20 @@ export function formatOrchestrateResult(accountName, live, failedLabels) {
 }
 
 const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
+
+// 单次探测的最长等待：页面卡死时 page.evaluate 可能永不返回，
+// 不设上限会让 #tick 一直挂着，watcher 表面 watching=true 却再也不会更新。
+export const PROBE_TIMEOUT_MS = 5000;
+const TIMED_OUT = Symbol('probe-timeout');
+function withProbeTimeout(promise, ms = PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(TIMED_OUT), ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      () => { clearTimeout(timer); resolve(TIMED_OUT); },
+    );
+  });
+}
 
 /**
  * 每账号一个的开播状态监听器：只探测开播状态并推边沿事件，
@@ -241,15 +254,12 @@ export class LiveStatusWatcher {
   async #pageStable(page) {
     if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return false;
     if (typeof page.evaluate !== 'function') return false;
-    try {
-      const st = await page.evaluate(() => ({
-        readyState: document.readyState,
-        hasBody: Boolean(document.body && document.body.children.length > 0),
-      }));
-      return st.readyState === 'complete' && st.hasBody;
-    } catch {
-      return false;
-    }
+    const st = await withProbeTimeout(page.evaluate(() => ({
+      readyState: document.readyState,
+      hasBody: Boolean(document.body && document.body.children.length > 0),
+    })));
+    if (st === TIMED_OUT || !st || typeof st !== 'object') return false;
+    return st.readyState === 'complete' && st.hasBody;
   }
 
   async #tick(key, state, generation) {
@@ -271,9 +281,14 @@ export class LiveStatusWatcher {
 
       let live;
       try {
-        const r = await this.deps.isLive(page);
-        // 探测失败（Result 失败）按读数无效处理，不冒泡打断轮询
-        if (!r || r.ok !== true) { nextDelay = this.#backoff(state); return; }
+        // 读状态同样有界：卡死的页面不能把整个 watcher 挂在一次探测上
+        const r = await withProbeTimeout(this.deps.isLive(page));
+        // 探测失败（Result 失败 / 超时）按读数无效处理，不冒泡打断轮询
+        if (r === TIMED_OUT || !r || r.ok !== true) {
+          if (r === TIMED_OUT) this.deps.logger.warn('探测开播状态超时（' + PROBE_TIMEOUT_MS + 'ms），本次读数作废');
+          nextDelay = this.#backoff(state);
+          return;
+        }
         live = r.value === true;
       } catch (e) {
         this.deps.logger.warn('探测开播状态失败：' + (e?.message || String(e)));

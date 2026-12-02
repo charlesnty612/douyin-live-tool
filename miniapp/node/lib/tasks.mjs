@@ -1,7 +1,7 @@
-// 任务调度：移植 IntervalTask / retry / BaseTask 熔断 / popupLoopPlan 的核心语义
+// 任务调度：定时循环、可中断重试、连续失败熔断、商品轮播计划
 import { ok, fail, isOk, isFail, isAbort } from './result.mjs';
 
-// 连续失败熔断（对齐 BaseTask 默认阈值 5）
+// 连续失败熔断（默认阈值 5）
 export function createBreaker(threshold = 5) {
   let failures = 0;
   return {
@@ -20,7 +20,7 @@ export const sleep = (ms, signal) => new Promise((resolve, reject) => {
   signal?.addEventListener?.('abort', onAbort, { once: true });
 });
 
-// runWithRetry（对齐 tasks/retry.ts：maxRetries 3, delay 1000，可中断）
+// runWithRetry：maxRetries 3、delay 1000，可中断
 export async function runWithRetry(fn, { maxRetries = 3, retryDelay = 1000, signal, onRetryError, logger, shouldRetry } = {}) {
   let attempt = 0, last;
   while (attempt <= maxRetries) {
@@ -45,7 +45,7 @@ export async function runWithRetry(fn, { maxRetries = 3, retryDelay = 1000, sign
   return last;
 }
 
-// 商品轮播计划（对齐 shared/popupLoopPlan.ts）
+// 商品轮播计划：把用户配置规范成可执行的队列项
 export function buildQueue(config) {
   const ids = Array.isArray(config.goodsItems) && config.goodsItems.length > 0
     ? config.goodsItems.map(g => ({ id: g.id, name: g.name, displayMs: g.displayMs, gapMs: g.gapMs }))
@@ -67,32 +67,73 @@ export function selectNext(mode, queue, index) {
   return { index: i, item: queue[i] };
 }
 
-// 定时循环任务：对齐 IntervalTask 的 setTimeout 链 + AbortController + 熔断
+// 停止时等待在途执行的默认上限：超过就如实上报「在途未收尾」，绝不假装停干净
+export const STOP_IDLE_TIMEOUT_MS = 15000;
+
+// 定时循环任务：setTimeout 链 + AbortController + 熔断
+// 停止的真实结果（stopped / already-stopped / not-found / stop-failed）：
+//   1) 先 abort 当前 signal；2) 有界等待在途 execute 真正结束（whenIdle）；
+//   3) 再执行 onStop 清理（取消讲解等），保证清理与在途点击不并发操作同一页面；
+//   4) 清理失败的 reason 记入 stopCleanupFailed 并随事件上报，不静默吞掉。
 export function createIntervalTask({ execute, getConfig, taskName, onEvent, onStop, logger }) {
   const breaker = createBreaker();
   let running = false, timer = null, controller = null, lastError = null;
+  let inFlight = null;              // 正在执行的 execute（Promise 或 null）
+  let stopCleanupFailed = null;
+  let suspended = false;            // 暂停（点名/跳转期间不启动新一轮，避免与抢占页面锁）
   const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const stop = async () => {
-    if (!running) return;
-    running = false; clear();
-    if (controller) { controller.abort(); controller = null; }
-    try { await onStop?.(); } catch {}
-    onEvent?.({ type: 'stopped', taskName, reason: 'manual' });
+
+  // 有界等待在途执行收尾：true=确实空了，false=超时（调用方必须如实上报，不能当成已停）
+  const whenIdle = async (timeoutMs = STOP_IDLE_TIMEOUT_MS) => {
+    if (!inFlight) return true;
+    const wait = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : STOP_IDLE_TIMEOUT_MS;
+    let t = null;
+    const timeout = new Promise((resolve) => { t = setTimeout(() => resolve(false), wait); t.unref?.(); });
+    try {
+      return await Promise.race([inFlight.then(() => true, () => true), timeout]);
+    } finally { if (t) clearTimeout(t); }
   };
+
+  // waitIdle=false 只用于「从本轮 tick 内部因熔断停止」：此时等待自己结束必然自锁，
+  // 而本轮之外没有任何在途执行，清理可以立即进行。
+  const stopOnce = async ({ waitIdle = true } = {}) => {
+    if (!running) return { stopped: false, alreadyStopped: true, idle: true, stopCleanupFailed };
+    running = false;
+    clear();
+    const aborted = controller;
+    if (aborted) { try { aborted.abort(); } catch {} }
+    // 先等在途 tick 收尾（有界），再清理：避免 onStop 与在途点击并发操作同一页面
+    const idle = waitIdle ? await whenIdle() : true;
+    controller = null;
+    stopCleanupFailed = null;
+    try {
+      await onStop?.();
+    } catch (e) {
+      stopCleanupFailed = e?.message || String(e);
+      logger?.warn?.(taskName + ' 停止清理失败：' + stopCleanupFailed);
+    }
+    onEvent?.({ type: 'stopped', taskName, reason: 'manual', stopCleanupFailed });
+    return { stopped: true, alreadyStopped: false, idle, stopCleanupFailed };
+  };
+  const stop = () => stopOnce({ waitIdle: true });
   const start = () => {
     if (running) return;
-    running = true; breaker.reset(); lastError = null;
+    running = true; breaker.reset(); lastError = null; stopCleanupFailed = null;
     onEvent?.({ type: 'running', taskName });
     tick();
   };
   const tick = async () => {
-    if (!running) return;
+    if (!running || suspended) return;
     clear();
     if (controller) controller.abort();
     controller = new AbortController();
     const signal = controller.signal;
     const cfg = getConfig();
     const interval = Number.isFinite(cfg.scheduler?.interval) && cfg.scheduler.interval > 0 ? cfg.scheduler.interval : 1000;
+    // inFlight 覆盖整轮（含收尾与下一次调度判断），stop() 的 whenIdle 才等到「这一轮真的结束」
+    let finish;
+    const round = new Promise((resolve) => { finish = resolve; });
+    inFlight = round;
     try {
       const r = await execute(signal, cfg);
       if (isOk(r)) { breaker.success(); }
@@ -101,7 +142,7 @@ export function createIntervalTask({ execute, getConfig, taskName, onEvent, onSt
         const s = breaker.failure();
         if (s.tripped) {
           logger?.error?.(`${taskName} 连续失败 ${s.failures} 次，已熔断停机`);
-          await stop();
+          await stopOnce({ waitIdle: false });
           onEvent?.({ type: 'stopped', taskName, reason: 'error', error: lastError });
           return;
         }
@@ -110,17 +151,45 @@ export function createIntervalTask({ execute, getConfig, taskName, onEvent, onSt
       if (signal.aborted) return;
       lastError = e?.message || String(e);
       const s = breaker.failure();
-      if (s.tripped) { await stop(); onEvent?.({ type: 'stopped', taskName, reason: 'error', error: lastError }); return; }
+      if (s.tripped) { await stopOnce({ waitIdle: false }); onEvent?.({ type: 'stopped', taskName, reason: 'error', error: lastError }); return; }
+    } finally {
+      finish();
+      if (inFlight === round) inFlight = null;
     }
     if (running && !signal.aborted) timer = setTimeout(tick, interval);
   };
-  const updateConfig = () => { if (running) { clear(); controller?.abort(); controller = null; tick(); } };
-  return { start, stop, updateConfig, isRunning: () => running, get lastError() { return lastError; }, get failures() { return breaker.count; } };
+  const updateConfig = () => { if (running && !suspended) { clear(); controller?.abort(); controller = null; tick(); } };
+  // 暂停/恢复：点名要在「轮播完全停下」之后再抢页面锁，
+  // 否则 updateConfig 会立刻起一轮新 tick 和点名抢同一把锁，可能多点一次讲解。
+  const suspend = () => {
+    if (!running) return false;
+    suspended = true;
+    clear();
+    if (controller) { try { controller.abort(); } catch {} }
+    controller = null;
+    return true;
+  };
+  const resume = () => {
+    if (!running || !suspended) return;
+    suspended = false;
+    tick();
+  };
+  return {
+    start, stop, updateConfig, whenIdle, suspend, resume,
+    isRunning: () => running,
+    isSuspended: () => suspended,
+    get lastError() { return lastError; },
+    get failures() { return breaker.count; },
+    get stopCleanupFailed() { return stopCleanupFailed; },
+  };
 }
 
-// 话术准备（对齐 AutoCommentTask：变量替换 + 随机空格 + 50字校验）
+// 话术准备：变量替换 + 随机空格 + 50 字校验
+// 只接受「对象 + 字符串 content」：null / 数字 / 对象都会在发送时变成 "null"、"[object Object]"，
+// 必须在入口就过滤掉，而不是让它们跑到执行期再炸。
 export function prepareMessages(config) {
-  const messages = (config.messages || []).filter(m => (m.content || '').trim());
+  const raw = Array.isArray(config?.messages) ? config.messages : [];
+  const messages = raw.filter(m => m && typeof m === 'object' && typeof m.content === 'string' && m.content.trim());
   if (!messages.length) return fail(new Error('必须提供至少一条消息'));
   if (!config.unlimitedLength) {
     const bad = messages.findIndex(m => maxLen(m.content) > 50);
@@ -129,23 +198,33 @@ export function prepareMessages(config) {
   return ok(messages);
 }
 function maxLen(msg) {
+  const s = typeof msg === 'string' ? msg : String(msg ?? '');
   let n = 0;
-  for (let i = 0; i < msg.length; i++) {
-    if (msg[i] === '{') { const j = msg.indexOf('}', i + 1); if (j < 0) { n += msg.length - i; break; } n += Math.max(...msg.slice(i + 1, j).split('/').map(v => v.length)); i = j; }
-    else n++;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '{') {
+      const j = s.indexOf('}', i + 1);
+      if (j < 0) { n += s.length - i; break; }
+      // 变体里最长的那个才算真实长度（渲染后可能取到它）
+      n += Math.max(...s.slice(i + 1, j).split('/').map(v => v.length));
+      i = j;
+    } else n++;
   }
   return n;
 }
 export function renderMessage(content, extraSpaces) {
-  let out = String(content).replace(/\{([^{}]+)\}/g, (_, alt) => { const arr = alt.split('/'); return arr[Math.floor(Math.random() * arr.length)]; });
+  let out = String(content ?? '').replace(/\{([^{}]+)\}/g, (_, alt) => { const arr = alt.split('/'); return arr[Math.floor(Math.random() * arr.length)]; });
   if (extraSpaces) out = out.split('').map(c => c + (Math.random() < 0.25 ? ' ' : '')).join('');
   return out;
 }
+// 发言长度硬上限：渲染后（变体替换 + 随机空格）超过它就跳过，不发出去被平台截断/拒绝
+export const RENDERED_MESSAGE_MAX = 55;
 export function nextIndex(config, prev) {
-  const msgs = config.messages || [];
+  const msgs = Array.isArray(config?.messages) ? config.messages : [];
   if (!msgs.length) return 0;
   if (!config.random) return (prev + 1) % msgs.length;
   if (msgs.length <= 1) return 0;
+  // 首次（prev=-1）必须能随机到第 0 条：旧实现返回值恒为 1..n-1
+  if (!Number.isInteger(prev) || prev < 0) return Math.floor(Math.random() * msgs.length);
   let i = Math.floor(Math.random() * (msgs.length - 1));
   return i < prev ? i : i + 1;
 }

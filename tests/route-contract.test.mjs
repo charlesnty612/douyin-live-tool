@@ -69,7 +69,7 @@ function request(port, method, pathname, body) {
     const data = body === undefined ? null : JSON.stringify(body);
     const req = http.request({
       host: '127.0.0.1', port, method, path: pathname,
-      headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {},
+      headers: data ? { 'content-type': 'application/json', 'x-miniapp-request': '1', 'content-length': Buffer.byteLength(data) } : {},
     }, (res) => {
       let buf = '';
       res.setEncoding('utf8');
@@ -233,7 +233,9 @@ try {
   const st = await post('/api/task/stop', { identity: 'talent', accountId: 'default', type: 'comment' });
   check('8.5 停止返回命中结果', st.status === 200 && st.body?.data?.found === true, st.body);
   const stWrong = await post('/api/task/stop', { identity: 'merchant', accountId: 'default', type: 'comment' });
-  check('8.6 用另一身份停止不会命中', stWrong.status === 200 && stWrong.body?.data?.found === false, stWrong.body);
+  // 契约（本轮收紧）：未命中运行中任务必须 404 + TASK_NOT_FOUND，绝不返回 ok 让用户以为刹车生效
+  check('8.6 用另一身份停止不会命中（404，不谎报已停止）',
+    stWrong.status === 404 && stWrong.body?.code === 'TASK_NOT_FOUND', stWrong.body);
   const stNoId = await post('/api/task/stop', { accountId: 'default', type: 'comment' });
   check('8.7 停止缺身份被拒', stNoId.status === 400 && /未知身份/.test(String(stNoId.body?.error)), stNoId.body);
 
@@ -290,9 +292,13 @@ try {
   await post('/api/listener/start', { identity: 'talent', accountId: 'default', config: { source: 'control' } });
   listeners.get('talent::default')?.({ content: '还有货吗', nick_name: '丁' });
   check('11b.1 产生候选', await waitFor(() => domain.ai.pending.length === 1), domain.ai.pending.length);
-  const swAcc = await post('/api/identity/switch', { identity: 'talent', accountId: 'other' });
-  check('11b.2 同身份换账号返回作废条数', swAcc.status === 200 && swAcc.body?.data?.discardedPending === 1, swAcc.body);
-  eq('11b.3 换账号后候选清空', domain.ai.pending.length, 0);
+  // 有监听在跑时，同身份换账号默认必须被拦下（不能悄悄停掉用户的任务）
+  const swRefused = await post('/api/identity/switch', { identity: 'talent', accountId: 'other' });
+  check('11b.2 有监听在跑时换账号被 409 NEED_STOP 拦下',
+    swRefused.status === 409 && swRefused.body?.code === 'NEED_STOP', swRefused.body);
+  const swAcc = await post('/api/identity/switch', { identity: 'talent', accountId: 'other', force: true });
+  check('11b.3 显式 force 换账号返回作废条数', swAcc.status === 200 && swAcc.body?.data?.discardedPending === 1, swAcc.body);
+  eq('11b.4 换账号后候选清空', domain.ai.pending.length, 0);
   // 回到 default 便于后续清除用例
   await post('/api/identity/switch', { identity: 'talent', accountId: 'default' });
 

@@ -143,7 +143,10 @@ async function makeDomain() {
   check('talent timeout fails', r.ok === false);
   check('timeout closes only talent session', closed.length === 1 && closed[0] === 'talent::default', closed);
 
-  // 取消商家授权：只取消商家
+  // 取消商家授权：只取消商家。
+  // 先显式切换身份（跨身份切换会按设计关闭旧身份的会话），再清空记录，
+  // 这样下面断言的「关闭了谁」只反映取消授权本身，而不是身份切换的副作用。
+  await d.switchIdentity('merchant', 'default');
   closed.length = 0;
   const p = d.authorize('merchant', 'default', { timeoutMs: 5000 });
   await new Promise(res => setTimeout(res, 80));
@@ -152,7 +155,9 @@ async function makeDomain() {
   check('merchant cancel fails result', r2.ok === false);
   check('cancel closes only merchant session', closed[0] === 'merchant::default', closed);
 
-  // 不带身份取消：清理该账号所有进行中授权
+  // 不带身份取消：清理该账号所有进行中授权（同样先显式切回达人身份）
+  await d.switchIdentity('talent', 'default');
+  closed.length = 0;
   const p1 = d.authorize('talent', 'default', { timeoutMs: 5000 });
   await new Promise(res => setTimeout(res, 80));
   const any = await d.cancelAnyAuthorize('default');

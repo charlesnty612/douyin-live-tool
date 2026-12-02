@@ -26,8 +26,11 @@ export async function performJump({
   const prev = Number.isInteger(currentIndex) && currentIndex >= 0 ? queue[currentIndex] : null;
   if (prev && prev.id !== item.id) {
     const c = await cancelPopup(page, prev.id, signal);
-    // 取消上一个失败不阻断点名：目标商品仍需讲解
-    if (!isOk(c)) logger?.warn?.( `点名前取消上一个讲解失败（继续点名）：${c.error.message}` );
+    // 取消当前讲解失败时必须停下：平台可能把紧接着的点击当成「取消/切换」，
+    // 点名目标未必真正生效，继续点会给出「已点名」的假结论。
+    if (!isOk(c)) {
+      return fail(new Error(`点名前取消当前讲解失败（${c.error.message}）：已停止，请到中控台确认当前讲解状态后重试`));
+    }
   }
 
   const r = await performPopup(page, item.id, signal);

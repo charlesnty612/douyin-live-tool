@@ -184,17 +184,31 @@ function deployPage({ rows, onDeploy } = {}) {
     $: async (sel) => (sel.includes('作废') ? voidBtn : null),
     $$: async () => [],
   };
-  const confirm = { click: async () => order.push('void-confirm') };
+  const confirm = {
+    textContent: async () => '作废',
+    isDisabled: async () => false,
+    click: async () => order.push('void-confirm'),
+  };
+  // 真实页面里确认按钮在 .auxo-modal-content 内：替身必须复刻这个结构，
+  // 因为生产代码现在只在「可见且像红包作废」的模态里找按钮（不再全页回退）。
+  const voidModal = {
+    isVisible: async () => true,
+    textContent: async () => '确认作废该红包？作废后不可恢复',
+    $$: async (sel) => (sel === 'button' ? [confirm] : []),
+  };
   const page = {
     clicked: order,
     isClosed: () => false,
     async waitForSelector(sel) {
       if (sel === RED_PACKET_SELECTORS.openButton) return { getAttribute: async () => null, click: async () => order.push('open') };
       if (sel === RED_PACKET_SELECTORS.shopTab) return { click: async () => order.push('tab') };
-      if (sel === RED_PACKET_SELECTORS.voidConfirm) return confirm;
       return null;
     },
-    async $$(sel) { return sel === RED_PACKET_SELECTORS.activeRows ? [activeRow] : []; },
+    async $$(sel) {
+      if (sel === RED_PACKET_SELECTORS.activeRows) return [activeRow];
+      if (sel === RED_PACKET_SELECTORS.modalContainer) return [voidModal];
+      return [];
+    },
     async $() { return null; },
   };
   const r = await performSendRedPacket(page, {
@@ -254,12 +268,22 @@ function fullDeployPage({ onConfirm, onDeploy, activeRows = [], activeRowsAfterC
       if (sel === RED_PACKET_SELECTORS.voidConfirm) return null;
       if (sel === RED_PACKET_SELECTORS.durationDropdown) return { click: async () => order.push('dropdown') };
       if (sel === RED_PACKET_SELECTORS.durationOption('10分钟')) return { click: async () => order.push('option') };
-      if (sel === RED_PACKET_SELECTORS.confirmButton) {
-        return { click: async () => { order.push('confirm'); confirmed = true; onConfirm?.(); } };
-      }
       return null;
     },
     async $$(sel) {
+      // 投放设置弹窗：确认前一直在；confirmStaysOpen=true 时确认后仍留着（模拟「弹窗没关」）
+      if (sel === RED_PACKET_SELECTORS.modalContainer) {
+        if (confirmed && !confirmStaysOpen) return [];
+        return [{
+          isVisible: async () => true,
+          textContent: async () => '店铺红包 投放设置 限时领取',
+          $$: async (s) => (s === 'button' ? [{
+            textContent: async () => '确定',
+            isDisabled: async () => false,
+            click: async () => { order.push('confirm'); confirmed = true; onConfirm?.(); },
+          }] : []),
+        }];
+      }
       if (sel === RED_PACKET_SELECTORS.activeRows) {
         const list = confirmed && activeRowsAfterConfirm ? activeRowsAfterConfirm : activeRows;
         return list.map(activeRow);

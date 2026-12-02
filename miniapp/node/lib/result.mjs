@@ -8,7 +8,7 @@ export const andThen = (r, fn) => isOk(r) ? fn(r.value) : r;
 export const unwrap = (r) => { if (isOk(r)) return r.value; throw r.error; };
 export const errText = (e) => e instanceof Error ? (e.stack || e.message) : String(e);
 
-// 平台异常类型（对齐原仓库 PlatformError 的判定口径）
+// 平台异常类型：页面/元素/文案不符/不可用/超出次数/空列表/取消/发送未确认
 export class PlatformError extends Error {
   constructor(name, detail) { super(detail); this.name = name; this.detail = detail; }
 }

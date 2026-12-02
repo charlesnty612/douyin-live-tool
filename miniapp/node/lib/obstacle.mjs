@@ -1,5 +1,4 @@
-// 遮挡守卫：移植自 shared/obstacleMatch.ts + electron/main/platforms/obstacle-guard.ts
-// + douyin/constant.ts 的 OBSTACLE_SELECTORS。
+// 遮挡守卫：只识别「讲解录制及分发」引导弹窗，命中才点一次确认。
 //
 // 只做两件事：
 //   1. 判定某个模态是不是「讲解录制及分发」引导弹窗（AND 两步：关键词命中 + 安全确认按钮存在）；
@@ -12,7 +11,7 @@
 //     即使文案里含「确定」也绝不点（「不确定」包含「确定」，「确定删除」是破坏性操作）。
 //   - 确认按钮用「整串相等」判定，不用 includes。
 
-/** 抖音中控台「讲解录制及分发」引导模态的选择器（douyin/constant.ts OBSTACLE_SELECTORS.RECORDING_GUIDE） */
+/** 抖音中控台「讲解录制及分发」引导模态的选择器 */
 export const OBSTACLE_SELECTORS = Object.freeze({
   RECORDING_GUIDE: Object.freeze({
     key: 'recording-guide',
@@ -27,7 +26,7 @@ export const OBSTACLE_SELECTORS = Object.freeze({
   }),
 });
 
-/** 默认判定关键词（与桌面 obstacleMatch 默认值一致） */
+/** 默认判定关键词 */
 export const DEFAULT_OBSTACLE_KEYWORDS = Object.freeze({
   titleIncludes: Object.freeze(['讲解录制', '录制及分发', '讲解录制及分发']),
   confirmTexts: Object.freeze(['确定', '我知道了']),
@@ -77,7 +76,7 @@ export function matchObstacle(title, body, buttonTexts, keywords = DEFAULT_OBSTA
 
 const truncate = (text, max = 30) => (text.length > max ? text.slice(0, max) + '…' : text);
 
-// 页面对象 -> guard：同一页面复用同一份去重状态（等价桌面 WeakMap）
+// 页面对象 -> guard：同一页面复用同一份去重状态
 const guards = new WeakMap();
 
 async function withTimeout(task, timeoutMs, onTimeout) {
@@ -117,10 +116,12 @@ export function createObstacleGuard(page, handlers, options = {}) {
   const isDead = (target) => !target || (typeof target.isClosed === 'function' && target.isClosed());
 
   async function dismissOne(target, descriptor, token) {
-    if (token.cancelled || isDead(target)) return 'none';
+    // token.cancelled 由超时置位，signal 让底层 Playwright 调用真正中止
+    const aborted = () => token.cancelled || Boolean(token.signal && token.signal.aborted);
+    if (aborted() || isDead(target)) return 'none';
 
     const containers = await target.$$(descriptor.container).catch(() => []);
-    if (token.cancelled || isDead(target)) return 'none';
+    if (aborted() || isDead(target)) return 'none';
     if (!containers || containers.length === 0) return 'none';
 
     for (const container of containers) {
@@ -132,7 +133,7 @@ export function createObstacleGuard(page, handlers, options = {}) {
         if (text) modalText = modalText ? modalText + ' ' + text : text;
       }
       // 超时悬挂时可能在读文本期间才返回：此后任何异步边界都不许继续点击
-      if (token.cancelled || isDead(target)) return 'none';
+      if (aborted() || isDead(target)) return 'none';
 
       const keywords = {
         titleIncludes: descriptor.titleIncludes,
@@ -176,7 +177,7 @@ export function createObstacleGuard(page, handlers, options = {}) {
         continue;
       }
       // 点击前最后一次校验：超时取消或页面已关，绝不发迟到点击
-      if (token.cancelled || isDead(target)) return 'none';
+      if (aborted() || isDead(target)) return 'none';
 
       await handle.dispatchEvent('click');
       recentDismissed.set(descriptor.key, Date.now());
@@ -190,12 +191,13 @@ export function createObstacleGuard(page, handlers, options = {}) {
     // 上一轮（含已超时但仍悬挂的轮次）没真正结束前，新调用直接 none
     if (inFlight) return 'none';
     inFlight = true;
-    const token = { cancelled: false };
+    const controller = new AbortController();
+    const token = { cancelled: false, signal: controller.signal };
     const list = descriptor ? [descriptor] : handlers;
 
     const runRound = async () => {
       for (const item of list) {
-        if (token.cancelled || isDead(target)) return 'none';
+        if (token.cancelled || controller.signal.aborted || isDead(target)) return 'none';
         const lastAt = recentDismissed.get(item.key);
         if (lastAt !== undefined && Date.now() - lastAt < RECENT_DISMISS_COOLDOWN_MS) continue;
         const result = await dismissOne(target, item, token);
@@ -206,13 +208,19 @@ export function createObstacleGuard(page, handlers, options = {}) {
 
     const task = runRound();
     const release = () => { inFlight = false; };
+    let timedOut = false;
     try {
-      const result = await withTimeout(task, roundTimeoutMs, () => { token.cancelled = true; });
-      if (token.cancelled) {
-        // 超时返回 none，但保持单飞标记到悬挂任务真正结束
-        task.then(release, release);
-      } else {
-        release();
+      const result = await withTimeout(task, roundTimeoutMs, () => {
+        timedOut = true;
+        token.cancelled = true;
+        // 真正中止底层操作：只放弃等待会让悬挂任务继续在页面上点，
+        // 而 inFlight 一直被占着，后续轮询全部跳过（遮挡守卫「假死」）。
+        try { controller.abort(); } catch {}
+      });
+      release();
+      if (timedOut) {
+        // 迟到的结果不再触发点击（dismissOne 每个异步边界都检查过 aborted）
+        task.then(() => {}, () => {});
       }
       return result;
     } catch (e) {

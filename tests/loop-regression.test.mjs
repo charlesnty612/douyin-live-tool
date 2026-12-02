@@ -71,7 +71,7 @@ domain.runtime.getSession = async (sk) => ok(seedSession(domain, sk));
 const request = (method, p, body) => new Promise((resolve, reject) => {
   const data = body === undefined ? null : JSON.stringify(body);
   const req = http.request({ host: '127.0.0.1', port, method, path: p,
-    headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {} },
+    headers: data ? { 'content-type': 'application/json', 'x-miniapp-request': '1', 'content-length': Buffer.byteLength(data) } : {} },
   (res) => {
     let buf = ''; res.setEncoding('utf8');
     res.on('data', c => { buf += c; });
@@ -134,7 +134,12 @@ try {
     domain.state.runtime.live ||= {};
     domain.state.runtime.live['talent::default'] = { watch: true };
 
-    await domain.connect('talent', 'other');
+    // 契约（本轮收紧）：同身份换账号时旧账号有任务在跑 → 默认 409 NEED_STOP，
+    // 只有显式 force 才停任务；不允许「连一下就把用户正在跑的自动发言打断」。
+    const refused = await domain.connect('talent', 'other');
+    check('T3 换账号默认被拒绝（旧账号有任务在跑）', refused.ok === false && refused.error.code === 'NEED_STOP', { ok: refused.ok, code: refused.error?.code, value: refused.value });
+    check('T3 被拒时旧任务继续运行', task.isRunning() === true);
+    await domain.connect('talent', 'other', { force: true });
     check('T3 old comment task stopped', task.isRunning() === false);
     check('T3 old task handle removed', !domain.tasks.has(taskKey));
     check('T3 ai disabled on account switch', domain.ai.config.enabled === false);
@@ -150,8 +155,10 @@ try {
     await domain.startAutoComment('talent', 'other', { messages: [{ content: '话术一条' }], scheduler: { interval: 1000 } });
     const t = domain.tasks.get(domain.key('talent', 'other', 'comment'));
     check('T4 task running before reconnect', Boolean(t && t.isRunning()));
-    await domain.connect('talent', 'other');
-    check('T4 same-account reconnect keeps task', t.isRunning() === true);
+    const again = await domain.connect('talent', 'other');
+    check('T4 same-account reconnect keeps task', Boolean(t) && t.isRunning() === true);
+    // 已连接且页面健康时重复连接是幂等操作：不 reload（不会打断在跑任务），也不谎报重新连接
+    check('T4 重复连接幂等返回 already', again.ok === true && again.value?.already === true, again.value);
     await domain.stopTask('talent', 'other', 'comment');
   }
 
