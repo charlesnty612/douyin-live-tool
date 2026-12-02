@@ -23,6 +23,7 @@ import { installRedPacketService } from './services/red-packet.mjs';
 import { installAiService } from './services/ai.mjs';
 import { installCommentService } from './services/comment.mjs';
 import { installObstacleService } from './services/obstacle.mjs';
+import { installLifecycleService } from './services/lifecycle.mjs';
 import { LiveStatusWatcher, claimLiveTransition, clearLiveTransition, planAutoStartActions, formatOrchestrateResult, AUTO_START_TASK_LABELS } from './live-status.mjs';
 import { createObstacleGuard, OBSTACLE_SELECTORS } from './obstacle.mjs';
 import {
@@ -34,7 +35,6 @@ import {
 // 依赖缝：生产默认注入真实 DOM / shelf 实现；回归可注入替身，
 // 从而让「HTTP 路由 → domain → 会话(page) → DOM 能力」整条链路可穿层断言，
 // 而不是只测孤立模块。除注入点外没有任何行为分支。
-const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: '评论监听' };
 
 // 红包预览 token 常量已迁至 services/red-packet.mjs；此处透明再导出，对外导入路径不变。
 export { RED_PACKET_TOKEN_TTL_MS, RED_PACKET_TOKEN_MAX } from './services/red-packet.mjs';
@@ -112,6 +112,7 @@ export class DouyinDomain {
     installAiService(this); // 第四步纯搬迁：ai 方法体已移到 services/ai.mjs
     installCommentService(this); // 第五步纯搬迁：comment/listener 方法体已移到 services/comment.mjs
     installObstacleService(this); // 第六步纯搬迁：obstacle 方法体已移到 services/obstacle.mjs
+    installLifecycleService(this); // 第六步纯搬迁：stop/cleanup 方法体已移到 services/lifecycle.mjs
   }
 
   // 顶层与元素级形状校验：磁盘内容不可信（手改、截断、旧版本），
@@ -253,114 +254,4 @@ export class DouyinDomain {
 
   // ===== 身份边界 =====
   // 会话键 = 身份 + 账号：达人/商家各自独立浏览器分区、独立任务、独立配置
-  // ===== 通用停止 / 清理 =====
-  // 停止必须显式给身份：缺身份一律拒绝，绝不按 accountId 猜归属
-  // 返回值是真实结果：stopped / already-stopped / not-found / stop-failed。
-  // 「未命中」绝不能返回成功——那会让用户以为安全刹车生效了，任务却还在别的账号上跑。
-  async stopTask(identity, accountId, type) {
-    try { requireIdentityDef(identity); }
-    catch (e) { return this.failResult(e?.message || '身份无效'); }
-    const KNOWN_TASK_TYPES = ['popup', 'comment', 'listener'];
-    if (!type) return this.failResult('请指定要停止的任务类型');
-    if (!KNOWN_TASK_TYPES.includes(type)) return this.failResult(`未知的任务类型：${String(type)}（只支持 popup / comment / listener）`);
-    const scope = this.accountScopeError(identity, accountId);
-    if (scope) return fail(Object.assign(new Error(scope), { code: 'ACCOUNT_MISMATCH' }));
-    const label = TASK_LABELS[type] || type;
-    const k = this.key(identity, accountId, type);
-    const cleanupKey = `${k}:cleanup`;
-    const cleanup = this.stopFns.get(cleanupKey);
-    let outcome = 'not-found';
-    let detail = null;
-    const task = this.tasks.get(k);
-    if (task) {
-      const wasRunning = task.isRunning();
-      const r = await task.stop();
-      this.tasks.delete(k);
-      if (r && r.stopCleanupFailed) { outcome = 'stop-failed'; detail = r.stopCleanupFailed; }
-      else if (r && r.idle === false) { outcome = 'stop-failed'; detail = '在途执行未在限定时间内收尾，清理未完成'; }
-      else outcome = wasRunning ? 'stopped' : 'already-stopped';
-    }
-    if (cleanup) {
-      try { cleanup(); this.stopFns.delete(cleanupKey); if (outcome === 'not-found') outcome = 'stopped'; }
-      catch (e) { this.stopFns.delete(cleanupKey); outcome = 'stop-failed'; detail = e?.message || String(e); }
-    }
-    // 只有真正停下才把任务状态写成 stopped；未命中时保留原状态，避免伪造「已停」
-    if (outcome === 'stopped' || outcome === 'already-stopped') {
-      this.setTaskState(identity, accountId, type, 'stopped', { reason: 'manual' });
-    }
-    // 任务全停后立刻停止遮挡轮询：空闲页面不许继续点击
-    this.refreshObstacle(identity, accountId);
-    await this.publish();
-    if (outcome === 'stopped') return ok({ identity, accountId, type, status: 'stopped', found: true });
-    if (outcome === 'already-stopped') {
-      return fail(Object.assign(new Error(`${label}当前并没有在运行（可能已被熔断或已停止）`), { code: 'TASK_ALREADY_STOPPED', status: outcome }));
-    }
-    if (outcome === 'stop-failed') {
-      return fail(Object.assign(new Error(`${label}停止未确认：${detail || '清理失败'}`), { code: 'STOP_FAILED', status: outcome }));
-    }
-    if (this.stoppedTaskKeys.has(k)) {
-      return fail(Object.assign(new Error(`${label}刚刚已经停止，当前没有在运行的任务`), { code: 'TASK_ALREADY_STOPPED', status: 'already-stopped' }));
-    }
-    return fail(Object.assign(
-      new Error(`没有找到${label}任务：当前身份/账号下没有在运行的任务（请确认账号标识与活动账号一致）`),
-      { code: 'TASK_NOT_FOUND', status: outcome },
-    ));
-  }
-  // 只停「本身份+本账号」的任务、订阅与开播探测
-  async stopAllFor(identity, accountId) {
-    const prefix = `${this.sessionKey(identity, accountId)}:`;
-    for (const [k, task] of [...this.tasks.entries()]) {
-      if (!k.startsWith(prefix)) continue;
-      try { await task.stop(); } catch {}
-      this.tasks.delete(k);
-    }
-    for (const [k, fn] of [...this.stopFns.entries()]) {
-      if (!k.startsWith(prefix)) continue;
-      try { fn(); } catch {}
-      this.stopFns.delete(k);
-    }
-    // 任务停了但探测器还在每 30 秒读状态，等于没停干净：一并停掉
-    this.stopLiveWatcherKey(this.sessionKey(identity, accountId));
-    // 无任务后遮挡轮询必须立即停，不能留在空闲页面上继续点
-    this.refreshObstacle(identity, accountId);
-  }
-  // 停全部（断开 / 全部清除 / dispose 用）
-  async stopAllTasks() {
-    for (const [k, task] of [...this.tasks.entries()]) { try { await task.stop(); } catch {} this.tasks.delete(k); }
-    for (const [k, fn] of [...this.stopFns.entries()]) { try { fn(); } catch {} this.stopFns.delete(k); }
-    // 任务全停 = 不再需要遮挡轮询；同时作废未使用的红包预览
-    this.stopAllObstacles();
-    this.discardRedPackets('tasks-stopped');
-  }
-  // 停单个「身份::账号」的开播探测（断开/清除/换账号/停任务都要收干净）
-  // 只 delete 引用不够：必须 stop(key) 让定时器真的停，再清去重表、最近动作与持久化记录，
-  // 否则重连后 watcher 会凭旧记录自己恢复轮询 —— 等于绕过用户重新点「开始探测」
-  // 配置按「身份::账号」存并合并：启动弹窗不再抹掉同账号的发言配置
-  async saveConfig(identity, accountId, config) {
-    try { requireIdentityDef(identity); }
-    catch (e) { return this.failResult(e?.message || '身份无效'); }
-    const key = this.configKey(identity, accountId);
-    this.state.configs[key] = { ...(this.state.configs[key] || {}), ...(config || {}) };
-    await this.publish();
-    return ok(true);
-  }
-  async dispose() {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.runtimeEpoch += 1; // 作废在途 connect/authorize
-    try { this.cancelAllAuth(); } catch {} // 中止在途扫码，别让它 dispose 后回写账号
-    // 探测器/遮挡轮询/红包快照必须最先停：它们都持有页面句柄，页面关掉后再停会空转或报错
-    try { this.stopAllLiveWatchers(); } catch {}
-    try { this.stopAllObstacles(); } catch {}
-    try { this.discardRedPackets('disposed'); } catch {}
-    // 先停全部任务与订阅（含 response 监听、WS），再关浏览器进程
-    for (const [k, task] of [...this.tasks.entries()]) { try { await task.stop(); } catch {} }
-    this.tasks.clear();
-    for (const fn of this.stopFns.values()) { try { fn(); } catch {} }
-    this.stopFns.clear();
-    try { this.ai?.stop?.(); } catch {}
-    try { await this.persist(); } catch {}
-    await this.runtime.dispose();
-    this.logger.info('领域服务已释放');
-  }
 }

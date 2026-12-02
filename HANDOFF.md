@@ -68,5 +68,17 @@
 - 测试零改动（无源码文本断言落在 obstacle 段）；全量 36/1102/0/0；STRUCTURE PASS 21/21。
 - 基线随步收紧：domain.mjs 413 → 366。
 
+## 第六步-c（搬 stop/cleanup 到 services）— 已完成
+- 新增 `services/lifecycle.mjs`(124)，纯搬迁：5 个方法 stopTask / stopAllFor / stopAllTasks / saveConfig / dispose，函数体逐字取自 domain，仅 class 方法声明改顶层函数声明；模块级 `TASK_LABELS` 随 stopTask 一并迁入（值未变）；install 装回实例。服务间零 import。
+- `domain.mjs`：366 → 257 行（净减 109；搬走 110 行块 + 2 行 install/import − 1 行 TASK_LABELS）；`app.js` 64 行未动。
+- 命名说明：用 lifecycle 而非 stop/cleanup —— 这一块除停止/清理外还含 `saveConfig`（配置落盘）与 `dispose`（整体释放），覆盖的是「实例生命周期」而非单纯停止；stop/cleanup 只是其中一段。
+- 测试零改动（无源码文本断言落在 lifecycle 段）；全量 36/1102/0/0；STRUCTURE PASS 22/22。
+- 基线随步收紧：domain.mjs 366 → 257。
+
+## 剩余内容与不再继续拆的理由
+domain.mjs 257 行，剩余为：`constructor`（装配依赖/状态/装 8 个服务）、`sanitizeState`（磁盘状态形状校验）、`init`（加载+迁移+启动广播）、`migrateConfigs`（旧配置迁移）、`snapshot`（对外状态视图）、`persist` / `publish`（落盘/广播）。
+- 这些是「纯状态入口 + 装配门面」：所有业务能力已迁至 8 个服务，domain 只持有 this.* 状态并把同名公开方法装回实例；再拆只会得到一堆只读写 this.state 的碎文件，既不减少耦合也不改善边界，属于为凑数字硬拆。
+- 早前遗留的两行 `// ===== 身份边界 =====` 注释（其描述的方法在第二步已迁到 accounts.mjs）原样保留，不在本批改动范围，不为此引入额外 diff。
+
 ## 后续步骤
-补完 domain 剩余一块（lifecycle / stop-cleanup）到 services；domain.mjs 当前 366 行（目标 ≤600，已达标）。
+无。domain.mjs 257 行（目标 ≤600 已达标）；待 Bunny 验收。
