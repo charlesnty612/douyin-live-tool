@@ -55,5 +55,11 @@
 - 突变验证两向均成立：①临时加未登记 `views/__mutation_probe.mjs` → `FAIL views/__mutation_probe.mjs 恰好登记一次 :: 实际 0 次`（红），删除回 `SUMMARY 16 passed, 0 failed`；②清单临时登记不存在的 `views/__phantom_not_on_disk.mjs` → 3 条 FAIL（红），还原回绿。
 - 全量 36 文件 / 1102 项 / 0 崩溃 / 0 失败；STRUCTURE OK。
 
+## 第六步-a（搬 comment/listener 到 services）— 已完成
+- 新增 `services/comment.mjs`(213)，纯搬迁：7 个方法 startAutoComment / startCommentWithConfig / sendBatch / startListener / onComment / listenerRecent / reply，函数体逐字取自 domain，仅 class 方法声明改为顶层函数声明（行为不变）；install 装回实例，this.X 仍指向同一份状态。服务间零 import。
+- `domain.mjs`：612 → 413 行（净减 199；搬走 201 行块 + 2 行 install/import）；`app.js` 64 行未动。
+- 测试零改动（这批无源码文本断言落在 comment 段）；全量 36/1102/0/0；STRUCTURE PASS 20/20。
+- 基线随步收紧：domain.mjs 612 → 413。
+
 ## 后续步骤
-补完 domain 剩余三块（comment / obstacle / lifecycle）到 services，逐块提交；domain.mjs 当前 612 行（目标 ≤600）。
+补完 domain 剩余两块（obstacle / lifecycle）到 services，逐块提交；domain.mjs 当前 413 行（目标 ≤600）。
