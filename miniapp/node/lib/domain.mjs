@@ -6,7 +6,7 @@
 import { ok, fail, isOk, isFail, errText, Abort, isAbort, isSendUnconfirmed } from './result.mjs';
 import { BrowserRuntime, platformSupportError, profileDirName } from './browser-runtime.mjs';
 import { Store } from './store.mjs';
-import { createIntervalTask, runWithRetry, buildQueue, selectNext, prepareMessages, renderMessage, nextIndex } from './tasks.mjs';
+import { createIntervalTask, runWithRetry, buildQueue, selectNext, prepareMessages, renderMessage, nextIndex, FALLBACK_GAP_MS, RENDERED_MESSAGE_MAX } from './tasks.mjs';
 import * as douyinDom from './douyin-dom.mjs';
 import * as shelfMod from './shelf.mjs';
 import { AIReplyEngine } from './ai-reply.mjs';
@@ -153,6 +153,13 @@ export class DouyinDomain {
     // listenerState：recent 必须是对象数组（旧版本可能写成字符串/空值）
     const ls = src.listenerState && typeof src.listenerState === 'object' && !Array.isArray(src.listenerState) ? { ...src.listenerState } : {};
     ls.recent = (Array.isArray(ls.recent) ? ls.recent : []).filter(c => c && typeof c === 'object' && !Array.isArray(c)).slice(-50);
+    const partitions = {};
+    const rawPartitions = ls.partitions && typeof ls.partitions === 'object' && !Array.isArray(ls.partitions) ? ls.partitions : {};
+    for (const [k, v] of Object.entries(rawPartitions)) {
+      if (!Array.isArray(v)) continue;
+      partitions[k] = v.filter(c => c && typeof c === 'object' && !Array.isArray(c)).slice(-50);
+    }
+    ls.partitions = partitions;
     out.listenerState = ls;
     return out;
   }
@@ -229,7 +236,7 @@ export class DouyinDomain {
         controlUrl: IDENTITY_DEFS[k].controlUrl,
       })),
       configs: this.state.configs,
-      listener: { recent: (this.state.listenerState?.recent || []).slice(-30) },
+      listener: { recent: this.listenerRecent(this.activeIdentity(), this.activeAccountId()) },
       ai: this.ai ? this.ai.snapshot() : null,
       live: this.liveSnapshot(),
       redPacket: this.redPacketSnapshot(),
@@ -272,7 +279,8 @@ export class DouyinDomain {
     if (!bind || !isKnownIdentity(bind.identity) || !bind.accountId) return null;
     const s = this.sessionOf(bind.identity, bind.accountId);
     if (!s) return null;
-    return (content) => this.deps.postComment(s.page, content);
+    // 透传调用方选项（signal）：点「停止 AI」后，尚未发出的自动回复能被真正取消
+    return (content, opts) => this.deps.postComment(s.page, content, opts);
   }
 
   // ===== 运行时唯一活动身份 =====
@@ -621,7 +629,7 @@ export class DouyinDomain {
         authorizeUrl: def.authorizeUrl,
         message: `已打开${def.fullLabel}授权窗口，请用抖音 App 扫码；本工具不读取账号密码。可随时点「取消授权」。`,
       });
-      // 授权必须在「账号作用域」里新开标签打开登录页（等价桌面 openUrlByElement → session.newTab）：
+      // 授权必须在「账号作用域」里新开标签打开登录页：
       // 抖店有小反爬，直接在当前中控台页 goto 登录地址会打乱登录页样式。
       // 新标签由 runtime.newTab(sk) 创建，sk 即「身份::账号」，绝不跨账号串用 cookie。
       const loginR = await this.deps.login(r.value.page, controller.signal, {
@@ -802,7 +810,7 @@ export class DouyinDomain {
     try { this.ai?.stop?.(); } catch {}
     try { this.ai?.discardPending?.('purged-all'); } catch {}
     this.discardRedPackets('purged-all');
-    this.state.listenerState = { recent: [] };
+    this.state.listenerState = { recent: [], partitions: {} };
     // 3) 扫盘删除全部 profile 并逐个回读
     const r = await this.runtime.purgeAllProfiles();
     const failedDirs = isOk(r) ? [] : (r.error?.failed || []).map(f => f.dir);
@@ -855,7 +863,13 @@ export class DouyinDomain {
     const task = createIntervalTask({
       taskName: '商品讲解弹窗',
       logger: this.logger,
-      getConfig: () => config,
+      // 「空档」必须真的进入调度间隔：旧实现让 gapMs 只影响「要不要取消」，
+      // 实际两轮之间恒为 1 秒（createIntervalTask 的默认值），用户设 5000ms 也无效。
+      // gapMs=0 表示「不取消当前讲解、立即切下一个」，用 1ms 间隔表达连续切换。
+      getConfig: () => ({
+        ...config,
+        scheduler: { interval: Math.max(1, Number.isFinite(config?.gapMs) && config.gapMs >= 0 ? config.gapMs : FALLBACK_GAP_MS) },
+      }),
       execute: async (signal, cfg) => {
         // 越过过去的执行一律跳过（点名/跳转已接手页面）
         if (signal?.aborted) return fail(Abort());
@@ -867,8 +881,13 @@ export class DouyinDomain {
         const item = sel.item;
         const r = await runWithRetry(
           () => withPageLock(() => this.deps.performPopup(s.page, item.id, signal)),
-          { signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
-            onRetryError: (e) => this.emit('warn', { message: `讲解失败，重试中：${e.message}` }) },
+          {
+            signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
+            // 讲解是 toggle 语义：只有「元素没找到/不可用」这类没产生副作用的失败才可重试。
+            // 把 ContentMismatch 也重试，会在「已切到取消讲解」时再点一次，把取消当成开启。
+            shouldRetry: (e) => e?.name === 'ElementNotFoundError' || e?.name === 'ElementDisabledError',
+            onRetryError: (e) => this.emit('warn', { message: `讲解失败，重试中：${e.message}` }),
+          },
         );
         if (!isOk(r)) return r;
         activeItem = item;
@@ -916,9 +935,10 @@ export class DouyinDomain {
     });
     // 点名：定位用户选中序号 → 取消当前讲解（若不同）→ 对目标执行真实 performPopup
     task.jump = async (position) => {
-      // 抢占当前轮播：递增代次使在飞轮播的收尾作废，并打断其显示期 sleep
+      // 抢占当前轮播：递增代次使在飞轮播的收尾作废，并「暂停」而不是立刻起新一轮——
+      // 旧实现用 updateConfig()，新 tick 会立刻和点名抢同一把页面锁，可能先讲一次别的商品。
       const myEpoch = gate.bumpJump();
-      task.updateConfig(); // 打断在飞的 execute（abort 其 signal）
+      task.suspend();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 90000);
       try {
@@ -935,7 +955,10 @@ export class DouyinDomain {
           await this.publish();
         }
         return r;
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        task.resume(); // 点名结束才恢复轮播（index/round 已在成功分支更新）
+      }
     };
     this.tasks.set(k, task);
     task.start();
@@ -1001,16 +1024,29 @@ export class DouyinDomain {
     if (!isOk(prepared)) return this.failResult(prepared.error.message);
     const k = this.key(identity, accountId, 'comment');
     if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
+    // 执行期必须用「过滤后的」话术数组：旧实现只拿 prepared 做校验，
+    // 执行仍按原始数组轮播，空白项会被当成一条真实话术去发（并触发重试/熔断）。
+    const execConfig = { ...config, messages: prepared.value };
     let idx = -1;
     const task = createIntervalTask({
-      taskName: '自动发言', logger: this.logger, getConfig: () => config,
-      execute: async (signal, cfg) => {
-        idx = nextIndex(cfg, idx);
-        const content = renderMessage(cfg.messages[idx].content, cfg.extraSpaces);
+      taskName: '自动发言', logger: this.logger, getConfig: () => execConfig,
+      execute: async (signal) => {
+        if (!execConfig.messages.length) return ok(true);
+        idx = nextIndex(execConfig, idx);
+        const msg = execConfig.messages[idx];
+        const content = renderMessage(msg.content, execConfig.extraSpaces);
+        // 渲染后再校验长度：变体替换与随机空格会把 50 字撑到 56+，平台会截断/拒绝
+        if (content.length > RENDERED_MESSAGE_MAX) {
+          this.emit('warn', { message: `第 ${idx + 1} 条话术渲染后 ${content.length} 字，超过 ${RENDERED_MESSAGE_MAX} 字上限，已跳过` });
+          return ok(true);
+        }
         const r = await runWithRetry(
-          () => this.deps.postComment(s.page, content, { pinTop: cfg.messages[idx].pinTop, signal }),
-          // 未确认的结果绝不重试：重试可能把已经发出去的那条再发一遍
-          { signal, maxRetries: 3, retryDelay: 1000, logger: this.logger, shouldRetry: (e) => !isSendUnconfirmed(e) },
+          () => this.deps.postComment(s.page, content, { pinTop: msg.pinTop, signal }),
+          {
+            signal, maxRetries: 3, retryDelay: 1000, logger: this.logger,
+            // 未确认不重试（可能重复对外发言）；空话术也不重试（重试 4 次只会卡住整个轮播）
+            shouldRetry: (e) => !isSendUnconfirmed(e) && e?.name !== 'EmptyCommentError',
+          },
         );
         if (isOk(r)) this.emit('comment', { identity, accountId, content, index: idx + 1, total: cfg.messages.length, pinned: r.value });
         if (isFail(r) && isSendUnconfirmed(r.error)) {
@@ -1051,19 +1087,34 @@ export class DouyinDomain {
     if (!isOk(saved)) return saved;
     return this.startAutoComment(identity, accountId, config);
   }
-  async sendBatch(identity, accountId, messages, count = 1) {
+  async sendBatch(identity, accountId, messages, count = 1, { signal, delayMs = 500 } = {}) {
     try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
     const act = this.assertActive(identity);
     if (!act.ok) return this.failResult(act.message);
     const s = this.sessionOf(identity, accountId);
     if (!s) return this.failResult('请先连接/授权抖音账号');
-    const list = Array.isArray(messages) ? messages.filter(m => String(m ?? '').trim()) : [messages];
+    // 严格入参：非数组会让 String(m) 变成 "undefined"/"[object Object]" 直接发出去；
+    // 非字符串项一律拒收，绝不替用户猜内容。
+    if (!Array.isArray(messages)) return this.failResult('messages 必须是字符串数组', 'BAD_MESSAGES');
+    const list = [];
+    for (const m of messages) {
+      if (typeof m !== 'string') return this.failResult('messages 里每一项都必须是字符串', 'BAD_MESSAGES');
+      const t = m.trim();
+      if (t) list.push(t);
+    }
     if (!list.length) return this.failResult('请提供要发送的内容');
     const n = Math.max(1, Math.min(100, Number(count) || 1));
+    const gap = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 500;
     let sent = 0;
     for (let i = 0; i < n; i++) {
       for (const m of list) {
-        const r = await this.deps.postComment(s.page, String(m));
+        // 条间节流：连续上百条会在几秒内触发平台风控，也给「停止」留出生效窗口
+        if (sent > 0 && gap > 0) {
+          const waited = await abortableDelay(gap, signal);
+          if (!isOk(waited)) return this.failResult(`已发送 ${sent} 条后取消，剩余未发送`, 'BATCH_CANCELLED');
+        }
+        if (signal?.aborted) return this.failResult(`已发送 ${sent} 条后取消，剩余未发送`, 'BATCH_CANCELLED');
+        const r = await this.deps.postComment(s.page, m, { signal });
         if (isOk(r)) { sent++; continue; }
         if (isSendUnconfirmed(r.error)) {
           // 已确认发出去几条、这一条状态未知：如实分开报，且不再继续发后面的
@@ -1130,12 +1181,29 @@ export class DouyinDomain {
     // AI 闭环：评论带着「来源身份+账号」进入，AI 只处理绑定到同一路中控台的评论
     void this.ai?.onComment?.(comment, { identity, accountId })
       .catch?.(e => this.logger.warn('AI 回复流程异常：' + (e?.message || String(e))));
-    const list = this.state.listenerState ||= { recent: [] };
-    list.recent ||= [];
-    list.recent.push({ ...comment, identity, accountId });
-    if (list.recent.length > 50) list.recent = list.recent.slice(-50);
+    const ls = this.state.listenerState ||= { recent: [] };
+    const key = this.sessionKey(identity, accountId);
+    // 评论流按「身份::账号」分区：换账号/清除后不能把上一路直播间的观众评论留在界面上
+    ls.partitions = ls.partitions && typeof ls.partitions === 'object' ? ls.partitions : {};
+    const part = Array.isArray(ls.partitions[key]) ? ls.partitions[key] : [];
+    part.push({ ...comment, identity, accountId });
+    ls.partitions[key] = part.slice(-50);
+    // 旧的全局 recent 仍维护最近 50 条（诊断/老客户端兼容），但展示只读分区
+    ls.recent = Array.isArray(ls.recent) ? ls.recent : [];
+    ls.recent.push({ ...comment, identity, accountId });
+    if (ls.recent.length > 50) ls.recent = ls.recent.slice(-50);
     this.emit('comment', { identity, accountId, ...comment });
     this.persist().catch(() => {});
+  }
+  // 当前活动账号的评论流（分区优先；旧状态没有分区时按来源字段过滤，绝不串号）
+  listenerRecent(identity, accountId) {
+    if (!identity || !accountId) return [];
+    const ls = this.state.listenerState || {};
+    const key = this.sessionKey(identity, accountId);
+    if (ls.partitions && Array.isArray(ls.partitions[key])) return ls.partitions[key].slice(-30);
+    return (Array.isArray(ls.recent) ? ls.recent : [])
+      .filter(c => c && c.identity === identity && c.accountId === accountId)
+      .slice(-30);
   }
   // 手动回复：必须显式身份，绝不按 accountId 反推
   async reply(identity, accountId, content) {
@@ -1218,7 +1286,12 @@ export class DouyinDomain {
     if (!act.ok) return this.failResult(act.message);
     const s = this.sessionOf(identity, accountId);
     if (!s) return this.failResult(`请先连接${def.fullLabel}中控台，再启动 AI 回复`);
-    this.ai.start({ identity, accountId });
+    try {
+      this.ai.start({ identity, accountId });
+    } catch (e) {
+      // 已在运行且绑定另一路中控台：拒绝静默改绑
+      return this.failResult(e?.message || 'AI 回复正在运行，请先停止', 'AI_RUNNING');
+    }
     await this.persistAi();
     return ok(this.ai.snapshot());
   }
@@ -1230,7 +1303,8 @@ export class DouyinDomain {
   // 确认发送：按候选回复自带的身份+账号解析会话，绝不使用当前绑定或全局指针
   async aiConfirm(id) {
     const r = await this.ai.confirm(String(id));
-    return isOk(r) ? ok(r.value) : this.failResult(r.error.message);
+    // code 必须透传：前端要靠 SEND_UNCONFIRMED 把结果显示成「待人工核查」而不是普通失败
+    return isOk(r) ? ok(r.value) : this.failResult(r.error.message, r.error.code);
   }
   async aiReject(id) { this.ai.reject(String(id)); return ok(true); }
   async aiModels() {
@@ -1239,7 +1313,7 @@ export class DouyinDomain {
   }
 
   // ===== 开播状态探测 + 开播/下播自动启停 =====
-  // 移植 LiveStatusWatcher + AutoStartService 的语义：
+  // 开播探测与自动启停的语义：
   //   - 探测只读（isLive 看直播标签），不产生任何对外业务动作；
   //   - 边沿经三层去抖确认后才编排一次，同一状态重复上报被去重表拦下；
   //   - 编排调用的是用户已保存的任务配置，未保存就不启动并如实记为失败。
@@ -1358,10 +1432,13 @@ export class DouyinDomain {
     if (!isKnownIdentity(identity)) return null;
     // 只编排活动身份：切换身份时旧身份的监听已被停掉，这里再兜一层
     if (this.activeIdentity() !== identity) return null;
-    if (!claimLiveTransition(this.liveTransitions, key, live)) return null;
+    // 先算「这次边沿要不要做点什么」，再消耗边沿：
+    // 旧顺序会把边沿吞掉——用户开播时才打开自动启停，之后一直直播中，就再也不会有边沿，
+    // 任务永远不会被自动启动（直到下一次真实上下播）。
     const cfg = this.liveConfigOf(identity, accountId);
     const plans = planAutoStartActions(cfg, live);
     if (!plans.length) return null;
+    if (!claimLiveTransition(this.liveTransitions, key, live)) return null;
 
     const failed = [];
     const savedCfg = this.state.configs[this.configKey(identity, accountId)] || {};
@@ -1593,7 +1670,7 @@ export class DouyinDomain {
 
   // ===== 通用停止 / 清理 =====
   // 停止必须显式给身份：缺身份一律拒绝，绝不按 accountId 猜归属
-  // 返回值是真实结果（对齐 TaskStopResult）：stopped / already-stopped / not-found / stop-failed。
+  // 返回值是真实结果：stopped / already-stopped / not-found / stop-failed。
   // 「未命中」绝不能返回成功——那会让用户以为安全刹车生效了，任务却还在别的账号上跑。
   async stopTask(identity, accountId, type) {
     try { requireIdentityDef(identity); }

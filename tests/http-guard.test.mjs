@@ -45,8 +45,11 @@ function raw(port, { method = 'POST', pathname = '/api/state', headers = {}, bod
     // 服务端在 413 后主动断连：底层 socket 的 error 必须自己吞掉，
     // 否则 request 结束后它就是一个没有监听者的 'error' 事件（会直接打崩进程）
     req.on('socket', (s) => s.on('error', () => {}));
-    if (data) req.write(data);
-    req.end();
+    if (data) {
+      // 大体积用例的服务端会先回 413 再断连：写入失败属预期，不能让 write 抛出去
+      try { req.write(data); } catch { /* 连接已被对端关闭 */ }
+    }
+    try { req.end(); } catch { /* 同上 */ }
   });
 }
 const JSON_HEADERS = { 'content-type': 'application/json', 'x-miniapp-request': '1' };

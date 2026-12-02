@@ -357,6 +357,9 @@ export async function start(context) {
     // 必须吞掉流上的 error，否则 IncomingMessage 的 'error' 会成为未捕获异常打崩进程。
     req.on('error', () => {});
     res.on('error', () => {});
+    // 客户端在上传中途断开（例如超限被 413 后主动取消）时，socket 自身也会报错；
+    // 只挂 req/res 的 error 监听不够——socket 上的 error 没有监听者会直接打崩进程。
+    req.socket?.on?.('error', () => {});
     const done = new Promise((resolve) => {
       res.on('finish', resolve);
       res.on('close', resolve);

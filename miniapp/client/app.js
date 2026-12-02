@@ -7,6 +7,9 @@
   // 否则页面重开后一次「清除登录数据 / 停止任务」就会打到 default，而真正在跑的账号安然无恙。
   let activeAccountId = null;
   let lastConfigKey = null; // 当前配置作用域（身份::账号），变化时重置表单 dirty
+  let lastSeenError = '';        // 已记入日志的当前错误指纹
+  let lastSeenErrorHistory = ''; // 已记入日志的历史错误指纹
+  let lastSnap = null;           // 最近一次服务端快照（忙碌态结束后据此重算按钮可用性）
   const targetAccountId = () => (($('auth-account-input') && $('auth-account-input').value) || '').trim() || 'default';
   const accountId = () => activeAccountId || targetAccountId();
 
@@ -170,11 +173,19 @@
 
   // ---- 通用请求 ----
   async function api(path, body) {
-    const resp = await fetch(path, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    let resp;
+    try {
+      resp = await fetch(path, {
+        method: body === undefined ? 'GET' : 'POST',
+        // 固定自定义头：跨站简单请求无法携带它（服务端据此拒绝），同时触发浏览器预检
+        headers: body === undefined ? undefined : { 'content-type': 'application/json', 'x-miniapp-request': '1' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (e) {
+      // 运行时已停止/端口变化时 fetch 直接 reject：必须给出明确提示，
+      // 否则事件处理器会永远停在「启动中…」。
+      return { ok: false, status: 0, error: '请求未到达运行时（可能已停止或端口已变），请重新打开 Mini App：' + (e?.message || String(e)) };
+    }
     let data = null;
     const text = await resp.text().catch(() => '');
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }
@@ -947,12 +958,17 @@
       : 'AI 未绑定中控台：请先完成授权与连接，再点上面的「开始自动回复」';
     $('ai-model-state').textContent = '当前生效模型：' + modelLabel(snap.model);
     const st = snap.stats || {};
-    $('ai-stats').textContent = `生成 ${st.generated||0} · 已发 ${st.sent||0} · 失败 ${st.failed||0} · 跳过 ${st.skipped||0} · 待确认 ${st.pendingConfirm||0}`;
+    // 「待确认」必须是当前列表长度（st.pendingConfirm 只增不减，会出现「待确认 12」但列表 2 条），
+    // 累计值单独标注，避免用户以为丢了候选。
+    const pendingNow = Array.isArray(snap.pending) ? snap.pending.length : 0;
+    $('ai-stats').textContent = `生成 ${st.generated||0} · 已发 ${st.sent||0} · 失败 ${st.failed||0} · 跳过 ${st.skipped||0} · 待确认 ${pendingNow}（累计 ${st.pendingConfirm||0}）`;
     const ul = $('ai-pending'); ul.innerHTML = '';
     for (const p of (snap.pending || [])) {
       const li = document.createElement('li');
       // 候选回复标明来源中控台：确认时只会回到这一路，不跟随当前选择
-      li.textContent = `${p.unconfirmed ? '［待核查］' : ''}${p.bind ? identityLabel(p.bind.identity) + ' · ' : ''}${p.nick || '观众'}：${p.comment} → ${p.reply} `;
+      // 候选必须标明来源「身份/账号」：同一身份多店铺时，用户要能确认「发送」会落到哪一路
+      const origin = p.bind ? identityLabel(p.bind.identity) + '/' + (p.bind.accountId || '未知账号') + ' · ' : '';
+      li.textContent = `${p.unconfirmed ? '［待核查］' : ''}${origin}${p.nick || '观众'}：${p.comment} → ${p.reply} `;
       const noBtn = document.createElement('button'); noBtn.textContent = '忽略';
       noBtn.onclick = async () => { await api('/api/ai/reject', { id: p.id }); };
       if (p.unconfirmed) {
@@ -1047,6 +1063,7 @@
   }
   function applyState(snap) {
     if (!snap) return;
+    lastSnap = snap;
     const r = snap.runtime || {};
     const c = $('conn-state');
     c.dataset.state = r.connected ? 'connected' : 'disconnected';
@@ -1079,15 +1096,32 @@
     fillFormsFromState(snap);
     // 业务错误只留在它自己的操作页与运行日志里，不再长期挂在中控台的红色告警上
     // （历史错误也只作日志说明，不伪装成本次连接的告警）
-    if (r.lastErrorHistory) logLine('上次会话提示：' + r.lastErrorHistory, 'warn');
-    if (r.lastError) logLine(r.lastError, 'err');
+    // 同一个错误只记一次：SSE 每次推送都会带 lastError/lastErrorHistory，
+    // 不去重会让两条错误交替刷满运行日志（而且没有任何新信息）。
+    if (r.lastErrorHistory && r.lastErrorHistory !== lastSeenErrorHistory) {
+      lastSeenErrorHistory = r.lastErrorHistory;
+      logLine('上次会话提示：' + r.lastErrorHistory, 'warn');
+    }
+    if (r.lastError && r.lastError !== lastSeenError) {
+      lastSeenError = r.lastError;
+      logLine(r.lastError, 'err');
+    }
+    if (!r.lastError) lastSeenError = '';
     if (snap.live) renderLive(snap.live);
     if (snap.redPacket) renderRedPacket(snap.redPacket);
-    const list = (snap.listener && snap.listener.recent) || [];
-    if (list.length) {
-      const ul = $('comment-stream'); ul.innerHTML = '';
-      for (const it of list) { const li = document.createElement('li'); li.textContent = `${it.nick_name || '观众'}：${it.content || ''}`; ul.appendChild(li); }
-      refreshCount('comment-stream');
+    // 评论流按快照重建：服务端给空数组时也要清空，
+    // 否则切换/清除账号后界面还挂着上一路直播间的评论（看起来像本场观众）。
+    if (snap.listener && Array.isArray(snap.listener.recent)) {
+      const ul = $('comment-stream');
+      if (ul) {
+        ul.innerHTML = '';
+        for (const it of snap.listener.recent) {
+          const li = document.createElement('li');
+          li.textContent = `${it.nick_name || '观众'}：${it.content || ''}`;
+          ul.appendChild(li);
+        }
+        refreshCount('comment-stream');
+      }
     }
     renderStatusBar(snap);
   }
@@ -1120,7 +1154,7 @@
       : live.confirmed ? '直播中' : '未直播';
     el.innerHTML = '';
     const rows = [
-      ['探测', live.watching ? '运行中（每 30 秒一次，连续 3 次一致才翻转）' : '未开启'],
+      ['探测', live.watching ? '运行中（每 30 秒一次，连续 3 次一致才翻转；首次直播中会立即启动已保存配置）' : '未开启'],
       ['已确认状态', confirmed],
       ['冷却剩余', live.cooldownRemainingMs > 0 ? Math.ceil(live.cooldownRemainingMs / 1000) + ' 秒' : '无'],
     ];
@@ -1149,7 +1183,7 @@
     setError('live-error', ''); setStatus('live-status', '启动中…');
     const d = await api('/api/live/watch', { identity: ident(), accountId: accountId(), enabled: true, config: liveConfigFromForm() });
     if (!d.ok) { setError('live-error', d.error); setStatus('live-status', ''); return; }
-    setStatus('live-status', '已开始探测开播状态（首次读数为基线，不会触发上下播动作）', 'ok');
+    setStatus('live-status', '已开始探测：首次检测到「直播中」会立即按已保存配置启动勾选的任务；首次检测到「未直播」只建立基线', 'ok');
   };
   $('btn-live-stop').onclick = async () => {
     if (!requireActiveIdentity('live-error', 'live-status')) return;
@@ -1224,21 +1258,37 @@
   };
   // ---- 长任务的忙碌态：请求期间禁用入口按钮并标记 aria-busy，避免重复提交 ----
   // 投放按钮由业务状态独占管理（预览成功才可点），一律不交给这里托管
+  // 忙碌态只标记 data-busy，不在结束时恢复「旧的 disabled 值」：
+  // 请求期间状态可能已经变了（任务已开始），恢复旧值会让按钮短暂重新可点。
+  const BUSY_IDS = [];
+  const TASK_START_IDS = new Set(['btn-popup-start', 'btn-comment-start', 'btn-ai-start', 'btn-live-start']);
+  function recomputeDisabled() {
+    for (const id of BUSY_IDS) {
+      const b = $(id);
+      if (!b) continue;
+      if (b.dataset.busy === '1') { b.disabled = true; continue; }
+      if (TASK_START_IDS.has(id)) continue; // 由 syncTaskUi 统一决定
+      b.disabled = false;
+    }
+    if (lastSnap) syncTaskUi(lastSnap);
+  }
   function busyify(id) {
     const btn = $(id);
     if (!btn || typeof btn.onclick !== 'function') return;
+    BUSY_IDS.push(id);
     const run = btn.onclick;
     btn.onclick = async (ev) => {
       const panel = btn.closest('[data-panel]');
-      const wasDisabled = btn.disabled;
-      btn.disabled = true;
+      btn.dataset.busy = '1';
       btn.setAttribute('aria-busy', 'true');
       if (panel) panel.setAttribute('aria-busy', 'true');
+      recomputeDisabled();
       try { return await run.call(btn, ev); }
       finally {
+        delete btn.dataset.busy;
         btn.removeAttribute('aria-busy');
-        btn.disabled = wasDisabled;
         if (panel) panel.removeAttribute('aria-busy');
+        recomputeDisabled();
       }
     };
   }

@@ -64,7 +64,8 @@ check('missing id rejected', pickJumpTarget([{ name: 'x' }], 1).ok === false);
   check('popup failure propagates', r.ok === false && /找不到讲解按钮/.test(r.error.message));
 }
 
-// 6) 取消上一个失败不阻断点名
+// 6) 取消上一个失败必须停止点名（P2-32）
+// 平台可能把紧接着的点击当成「取消/切换」，继续点会给出「已点名」的假结论。
 {
   let performed = null;
   const r = await performJump({
@@ -73,7 +74,20 @@ check('missing id rejected', pickJumpTarget([{ name: 'x' }], 1).ok === false);
     cancelPopup: async () => ({ ok: false, error: new Error('取消失败') }),
     emit: () => {}, accountId: 'default', logger: { warn() {} },
   });
-  check('cancel failure does not block jump', r.ok === true && performed === 101, { performed, ok: r.ok });
+  check('cancel failure stops the jump', r.ok === false && /取消当前讲解失败/.test(r.error.message), r.error?.message);
+  check('no popup is performed after failed cancel', performed === null, performed);
+}
+
+// 6b) 取消成功时照常点名（证明上面不是因为点名整体失效）
+{
+  let performed = null;
+  const r = await performJump({
+    queue, position: 1, currentIndex: 2, page: {}, signal: undefined,
+    performPopup: async (_p, id) => { performed = id; return { ok: true, value: true }; },
+    cancelPopup: async () => ({ ok: true, value: true }),
+    emit: () => {}, accountId: 'default', logger: { warn() {} },
+  });
+  check('cancel success lets the jump proceed', r.ok === true && performed === 101, { performed, ok: r.ok });
 }
 
 console.log('SUMMARY', pass, 'passed,', fail, 'failed');

@@ -3,13 +3,14 @@
 import { ok, fail, isOk, andThen, PlatformError, PageNotFound, ElementNotFound, ContentMismatch, ElementDisabled, MaxRetry, EmptyGoods, Abort, isAbort, EmptyComment, SendUnconfirmed } from './result.mjs';
 
 // 双身份：达人（巨量百应独立域）/ 抖店商家（fxg 商家链）。
-// 所有地址与选择器来自 ./identity.mjs（与线上页面逐字对齐），这里不写死单一入口。
+// 所有地址与选择器来自 ./identity.mjs（与线上页面一致），这里不写死单一入口。
 import { IDENTITY, IDENTITY_DEFS, requireIdentityDef, isAuthorizeLandingFor, isControlUrlFor, RISK_OR_ERROR_PATH_PATTERN as RISK_RE } from './identity.mjs';
+import { createMessageDeduper } from './dedupe.mjs';
 
 export { IDENTITY, IDENTITY_DEFS, isAuthorizeLandingFor, isControlUrlFor };
 export const RISK_OR_ERROR_PATH_PATTERN = RISK_RE;
 
-// 抖店电商大屏（主播版），对齐 DOUYIN_COMPASS_SCREEN_WITH_LIVE_ROOM_ID（两身份共用罗盘域）
+// 电商罗盘大屏（主播版，两种身份共用同一罗盘域）
 export const COMPASS_SCREEN_PREFIX = 'https://compass.jinritemai.com/screen/anchor/shop?live_room_id=';
 
 // 兼容旧引用的默认值（商人身份）；新代码一律显式传 identity
@@ -33,7 +34,9 @@ export const SELECTORS = {
   GOODS_ID_INPUT: 'div[class^="indexWrapper"] input',
   COMMENT_TEXTAREA: ['#input-comment-block-id textarea', 'div.comment-block textarea'],
   COMMENT_SUBMIT: ['#input-comment-block-id div[class^="inputSuffix"]', 'div[class*="commentSubmit"]'],
-  PIN_TOP_LABEL: ['#input-comment-block-id label', 'label.pin-top-label'],
+  // 只认「带置顶文案」或明确置顶样式的 label：容器内任意 label 可能属于别的设置项，
+  // 读到它的状态再点击，等于替用户改了别的开关。
+  PIN_TOP_LABEL: ['#input-comment-block-id label:has-text("置顶")', 'label.pin-top-label'],
   NEW_COMMENT_LABEL: '[class^="newCommentLabel"]',
   LIVE_TAG: 'span[class^="liveTag"]',
   COMPASS_LOGGED_IN: 'div[class^="userName"]',
@@ -76,11 +79,11 @@ export function isAuthorizeLandingUrl(url, { identity = DEFAULT_IDENTITY } = {})
   return isAuthorizeLandingFor(identity, url);
 }
 
-// 连接中控台：goto + 双向确认（对齐 helper.ts connect + judgeConnected）
+// 连接中控台：打开地址 + 双向确认（登录页 / 中控台元素）
 export const CONNECT_TIMEOUT_MS = 60000;
 export const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
-// 单趟「打开中控台 + 双向确认」（对齐 helper.ts connect + judgeConnected）。
+// 单趟「打开中控台 + 双向确认」。
 // 判据不变：URL 必须是「本身份」的中控台域 + 路径、不在风控/错误路径上、
 // 不能是登录页；跨身份地址一律判否。
 // 多候选选择器：任一出现即就绪；全部失败/超时才算未就绪。
@@ -142,7 +145,7 @@ export async function connectPage(page, signal, { timeoutMs = CONNECT_TIMEOUT_MS
   const args = { timeoutMs, identity, def, selectors };
   const before = await connectOnce(page, signal, args);
   if (!isOk(before)) return before;
-  // 桌面契约（douyin/index.ts:80-92）：抖店「直接登录进入中控台」时会出现两份完全相同的
+  // 抖店「直接登录进入中控台」时会出现两份完全相同的
   // DOM，导致定位到错误的商品/按钮；手动刷新即恢复正常，因此这里模拟刷新。
   try {
     await abortable(page.reload({ waitUntil: 'load', timeout: timeoutMs }), signal);
@@ -176,8 +179,8 @@ export async function connectPage(page, signal, { timeoutMs = CONNECT_TIMEOUT_MS
  * 扫码授权：打开登录页，等待登录态出现。
  * 必须有界：timeout:0 会永久挂起且无法取消（验收缺陷 1）。超时与取消都要返回明确原因。
  *
- * 打开方式对齐桌面（douyin/index.ts:94-108）：抖店有一个小反爬，
- * 直接在「当前中控台页」里 goto 登录地址会打乱登录页样式，桌面因此改为
+ * 打开方式：抖店有一个小反爬，直接在「当前中控台页」里 goto 登录地址会打乱登录页样式，
+ * 因此改为
  * 由账号作用域主动新开一个标签打开登录页，并把旧页关掉、会话主页面换成新页。
  * 这里用 opts.openTab（生产注入 runtime.newTab）复刻同一语义；
  * 未注入时退回当前页 goto（保留给单元替身与无新页能力的调用方）。
@@ -250,7 +253,7 @@ export async function isLive(page) {
   return ok(Boolean(badge));
 }
 
-// 虚拟滚动定位商品（对齐 helper.ts getItemFromVirtualScroller）
+// 虚拟滚动定位商品：逐屏滚动并按卡片内的序号比对
 export async function findGoodsItem(page, finder, targetId, signal) {
   const SCROLL_TOLERANCE = 10, LOAD_WAIT_MS = 1000, MAX = 10;
   // 候选选择器按顺序尝试：找不到元素时 page.$$ 返回空数组而不是抛错，
@@ -318,7 +321,7 @@ async function findActionButton(item, texts) {
   return null;
 }
 
-// 讲解按钮：已处于目标态绝不反点（对齐 helper.ts toggleButton）
+// 讲解按钮：按文案找按钮，已处于目标态绝不反点
 export async function togglePopup(page, item, signal) {
   const btn = await findActionButton(item, [TEXTS.POPUP, TEXTS.POPUP_CANCEL]);
   if (!btn) return fail(ElementNotFound('讲解按钮'));
@@ -338,7 +341,7 @@ export async function togglePopup(page, item, signal) {
   return fail(MaxRetry('toggleButton', 5));
 }
 
-// 取消讲解：先读文案，只有「讲解中」才点（对齐 core/popupCapability.ts closePopupCapability）
+// 取消讲解：先读文案，只有「讲解中」才点
 export async function closePopup(page, item, signal) {
   const btn = await findActionButton(item, [TEXTS.POPUP_CANCEL]);
   if (!btn) return fail(ElementNotFound('取消讲解按钮'));
@@ -365,7 +368,7 @@ export async function cancelPopup(page, sequence, signal) {
   return closePopup(page, item.value, signal);
 }
 
-// 读取商品列表（对齐 core/goodsListCapability.ts）
+// 读取商品列表：只把安全整数范围内的编号当序号
 export async function fetchGoodsList(page) {
   const r = ensurePage(page); if (!isOk(r)) return r;
   const container = await guard(() => page.$(GOODS_LIST_CONTAINER), '查找商品列表容器'); if (!isOk(container)) return container;
@@ -408,12 +411,12 @@ export async function fetchGoodsList(page) {
   return ok({ items: out, skipped, warnings });
 }
 
-// 发送评论（对齐 helper.ts comment + core/commentCapability.ts）
+// 发送评论：填写 → 读回校验 → 点击 → 回读输入框
 //
-// 与桌面的差异（本轮补强）：桌面只做「填 → 点发送」，发出后没有回查，点完就当成功；
-// 桌面自己也只在错误枚举里留了 COMMENT_SUBMIT_BUTTON_DISABLED「无法点击发送按钮，可能未输入文字」。
+// 比「填完就点、点完就当成功」多两层可验证：
+// 发送按钮不可用时直接失败（点了只会静默失败）。
 // 这里补两层可验证，且不猜选择器：
-//   1) 发送前：填完读回输入框，内容必须与要发的一致；发送按钮不可用直接失败（与桌面同语义）。
+//   1) 发送前：填完读回输入框，内容必须与要发的一致；发送按钮不可用直接失败。
 //   2) 发送后：只认「输入框被清空」这一个可验证信号。抖音没有可证实的「发送成功」提示选择器，
 //      所以不做猜测式断言；清空以外的结果一律 SendUnconfirmed ——
 //      既不算已发送，也不重试（重试可能把已经发出去的那条再发一遍）。
@@ -462,13 +465,18 @@ async function waitPinStateChanged(label, before, signal, timeoutMs) {
   }
 }
 
-async function waitTextareaCleared(ta, signal, timeoutMs) {
+// 回读输入框的三种结局必须分开：取消、页面关闭、真的等到超时。
+// 旧实现把它们都返回 false，最终一律说「发送结果未确认」——
+// 用户点了停止却被告知「可能已发出」，页面关掉也说不清到底发没发。
+async function waitTextareaCleared(ta, signal, timeoutMs, page) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (signal?.aborted) return false;
+    if (signal?.aborted) return 'aborted';
+    if (page && typeof page.isClosed === 'function' && page.isClosed()) return 'closed';
     const v = await readTextareaValue(ta);
-    if (v !== null && String(v).trim() === '') return true;
-    if (Date.now() >= deadline) return false;
+    if (v !== null && String(v).trim() === '') return 'cleared';
+    if (v === null && page && typeof page.isClosed === 'function' && page.isClosed()) return 'closed';
+    if (Date.now() >= deadline) return 'timeout';
     await new Promise(r => setTimeout(r, SEND_VERIFY_POLL_MS));
   }
 }
@@ -525,7 +533,7 @@ export async function postComment(page, message, opts = {}) {
   let btn = null;
   for (const s of SELECTORS.COMMENT_SUBMIT) { btn = await page.$(s).catch(() => null); if (btn) break; }
   if (btn) {
-    // 按钮可用性：不可用时点它只会静默失败，必须当场报出来（桌面同语义）
+    // 按钮可用性：不可用时点它只会静默失败，必须当场报出来
     if (typeof btn.isDisabled === 'function' && await btn.isDisabled().catch(() => false)) {
       return fail(ElementDisabled('发送按钮'));
     }
@@ -536,7 +544,11 @@ export async function postComment(page, message, opts = {}) {
     if (!isOk(pressed)) return pressed;
   }
   const timeoutMs = Number.isFinite(opts.verifyTimeoutMs) ? opts.verifyTimeoutMs : SEND_VERIFY_TIMEOUT_MS;
-  if (await waitTextareaCleared(ta, signal, timeoutMs)) return ok(pinned);
+  const outcome = await waitTextareaCleared(ta, signal, timeoutMs, page);
+  if (outcome === 'cleared') return ok(pinned);
+  if (outcome === 'aborted') return fail(Abort());
+  if (outcome === 'closed') return fail(PageNotFound());
+  // 只有「页面还在、输入框一直没清空」才是真正的未确认（可能已发出也可能没发）
   return fail(SendUnconfirmed());
 }
 
@@ -636,19 +648,26 @@ export async function runKeepAliveRound(page, emit, onSkip) {
   }
   return { clicked, skipped };
 }
-// 评论监听（中控台源）：page.on('response') 过滤 comment/info?（对齐 douyin/commentListener.ts ControlListener）
+// 评论监听（中控台源）：page.on('response') 过滤 comment/info?
+// 两层防护：
+//   1) msg_id 去重：同一批评论被刷新/重放/多响应携带时只处理一次（无 id 时退回昵称+内容）；
+//   2) keep 循环可等待：返回的停止函数在循环真正退出后 resolve，
+//      调用方 await 它就能确认「监听确实停了」，而不是 fire-and-forget。
 export function startControlListener(page, onComment, emit) {
+  const deduper = createMessageDeduper();
   const handler = async (response) => {
     try {
       if (!response.url().includes(COMMENT_INFO_API)) return;
       const body = await response.json();
       for (const c of (body?.data?.comment_infos || [])) {
-        onComment({ msg_id: c.comment_id, nick_name: c.nick_name, content: c.content, msg_type: 'comment', time: Date.now() });
+        const comment = { msg_id: c.comment_id, nick_name: c.nick_name, content: c.content, msg_type: 'comment', time: Date.now() };
+        if (!deduper.accept(comment)) continue;
+        onComment(comment);
       }
     } catch (e) { emit?.('warn', `评论响应解析失败：${e.message}`); }
   };
   page.on('response', handler);
-  // 保活：清遮挡 + 点新评论（对齐 keepPageRunning）
+  // 保活：清理遮挡弹窗 + 点开新评论
   let running = true;
   // 未识别模态常驻时每 3 秒都会命中：同文本 5 分钟内只 warn 一次，其余降为 debug，
   // 否则日志会被同一条 warn 刷满（与 obstacle.mjs 的降噪口径一致）。
@@ -658,15 +677,13 @@ export function startControlListener(page, onComment, emit) {
     const text = String(title ?? '');
     const now = Date.now();
     if (text === lastSkipText && now - lastSkipAt < 5 * 60 * 1000) {
-      // 同一模态常驻：不重复记日志（调用方的 emit 包装会把任何 level 都落成 warn，
-      // 传 debug 等于没节流）。只刷新时间戳，等它真的变了再记一次。
       lastSkipAt = now;
       return;
     }
     lastSkipText = text; lastSkipAt = now;
     emit?.('warn', '[保活] 未识别为挂机提示弹窗，不点击（' + reason + '）：' + text.slice(0, 30));
   };
-  const keep = async () => {
+  const loop = (async () => {
     while (running && !page.isClosed()) {
       try {
         // 不再无条件点击任意 auxo 主按钮——只点双重识别通过的挂机提示弹窗，
@@ -677,13 +694,18 @@ export function startControlListener(page, onComment, emit) {
       } catch (e) { emit?.('warn', `保活轮次失败：${e.message}`); }
       await new Promise(r => setTimeout(r, 3000));
     }
+  })().catch((e) => { emit?.('warn', `保活循环异常退出：${e?.message || String(e)}`); });
+  // 停止函数：同步摘掉监听（立刻生效），返回的 Promise 在循环退出后 resolve
+  return () => {
+    running = false;
+    try { page.off('response', handler); } catch {}
+    return loop;
   };
-  keep();
-  return () => { running = false; page.off('response', handler); };
 }
 
 // 评论监听（电商罗盘源）：复用抖音 ControlListener/CompassListener 中的罗盘响应解析口径
 export async function startCompassListener(page, context, onComment, emit) {
+  const deduper = createMessageDeduper();
   const findRoom = () => new Promise((resolve, reject) => {
     const onResp = async (response) => {
       if (!response.url().includes(COMPASS_ROOM_API)) return;
@@ -694,8 +716,15 @@ export async function startCompassListener(page, context, onComment, emit) {
   });
   const roomId = await findRoom();
   const compass = await context.newPage();
-  await compass.goto(URLS.COMPASS_SCREEN_PREFIX + roomId, { waitUntil: 'domcontentloaded' });
-  await compass.waitForSelector(SELECTORS.COMPASS_LOGGED_IN, { timeout: 30000 });
+  // goto / 登录态等待失败时必须关掉这个新标签页，否则重复启动会把标签页越堆越多
+  try {
+    await compass.goto(URLS.COMPASS_SCREEN_PREFIX + roomId, { waitUntil: 'domcontentloaded' });
+    await compass.waitForSelector(SELECTORS.COMPASS_LOGGED_IN, { timeout: 30000 });
+  } catch (e) {
+    try { await compass.close(); } catch {}
+    if (isAbort(e)) return fail(Abort());
+    return fail(new PlatformError('CompassOpenFailed', `打开罗盘大屏失败（已关闭该标签页）：${e?.message || String(e)}`));
+  }
   const handler = async (response) => {
     try {
       const u = response.url();
@@ -703,7 +732,15 @@ export async function startCompassListener(page, context, onComment, emit) {
         const data = await response.json();
         const groups = data?.data?.messages;
         if (!groups) return;
-        for (const arr of Object.values(groups)) { if (!Array.isArray(arr)) continue; for (const m of arr) if (m?.msg_id) onComment({ ...m, time: Date.now() }); }
+        for (const arr of Object.values(groups)) {
+          if (!Array.isArray(arr)) continue;
+          for (const m of arr) {
+            if (!m?.msg_id) continue;
+            const comment = { ...m, time: Date.now() };
+            if (!deduper.accept(comment)) continue;
+            onComment(comment);
+          }
+        }
       }
     } catch (e) { emit?.('warn', `罗盘响应解析失败：${e.message}`); }
   };

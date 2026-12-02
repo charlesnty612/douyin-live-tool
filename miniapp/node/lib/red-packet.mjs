@@ -1,4 +1,4 @@
-// 红包/福袋投放：移植自 platforms/core/redPacketDom.ts + redPacketFlow.ts + redPacketCapability.ts
+// 红包/福袋投放：打开发放面板 → 只读预览 → 作废唯一目标 → 投放 → 回读确认
 //
 // ⚠️ 这是本工具里唯一「不可逆」的业务动作组：作废生效中的红包、投放、点确定都无法撤回。
 // 因此四条防护必须同时成立，改本文件时不许删：

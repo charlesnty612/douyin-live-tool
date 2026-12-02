@@ -1,4 +1,4 @@
-// 抖音自动上车/上下架：移植自 platforms/douyin/shelf.ts + shelfPromotion.ts + core/shelfHttp.ts + shelfScan.ts
+// 抖音自动上车/上下架：加车走页面内 fetch；移出走商品卡片操作区并按商品 ID 回查
 // 真实口径：页面上下文内 fetch(credentials:'include')，不点 DOM、不在 Node 拼 cookie；ADD 非幂等，异常只回查。
 import { ok, fail, isOk, isFail } from './result.mjs';
 
@@ -88,7 +88,7 @@ async function callApi(page, { url, method = 'GET', body, timeoutMs = REQUEST_TI
   } catch (e) { return fail(shelfError('network', e?.message || String(e))); }
 }
 
-// 会话标识 ewid：从 performance 资源倒序找（对齐 readEwid）
+// 会话标识 ewid：从 performance 资源里倒序找最近一次请求携带的值
 export async function readEwid(page) {
   try {
     const v = await page.evaluate(() => {
@@ -285,7 +285,7 @@ async function textOfHandle(h) {
   try { return ((await h.textContent()) || '').trim(); } catch { return ''; }
 }
 
-// 在容器内按文字找按钮（与 element-finder 找「讲解」按钮同一手法）
+// 在容器内按文字找按钮（与找「讲解」按钮同一手法）
 async function findButtonByText(container, texts) {
   if (!container) return null;
   let buttons = [];

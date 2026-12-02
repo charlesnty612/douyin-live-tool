@@ -204,7 +204,7 @@ export class BrowserRuntime {
     this.contexts.delete(accountId);
     try { await s.context.close(); } catch (e) { this.logger.warn(`关闭浏览器失败：${e.message}`); }
   }
-  // 删除账号：关闭后清除磁盘登录态（对齐 AccountPartitionStorage.destroy 顺序）
+  // 删除账号：先关会话，再清磁盘登录态，最后回读确认
   // 新目录与历史目录都要删；删完逐个回读，只有都不存在才返回成功。
   async purgeAccount(accountId) {
     await this.closeSession(accountId);

@@ -177,7 +177,7 @@ function makeControl({ landed, hasPanel = true } = {}) {
 }
 {
   // 反例：新页打不开时必须显式失败，绝不偷偷退回「当前页 goto」——
-  // 退回就等于丢掉了桌面规避抖店反爬的整个理由，而且用户看不出来。
+  // 退回就等于丢掉了「新开标签规避抖店反爬」的整个理由，而且用户看不出来。
   let fellBack = false;
   const cur = {
     isClosed: () => false,

@@ -152,8 +152,14 @@ let clicks = [];
   // 结构看守：keep 循环体内不得出现「对 $() 取到的元素直接 dispatchEvent 点击」
   // 这一形状（把判定挪走或改写法都会被抓住）。
   const src = readFileSync(DOUYIN_DOM, 'utf8');
-  const keepBody = src.slice(src.indexOf('const keep = async ()'));
-  const keepFn = keepBody.slice(0, keepBody.indexOf('keep();'));
+  // 兼容两种写法：旧的自调用 `const keep = async () => {…}; keep();`
+  // 与新的「可等待循环」`const loop = (async () => {…})().catch(…)`。
+  // 抽出的仍是循环体本身，下面几条断言的意图不变。
+  const legacy = src.indexOf('const keep = async ()');
+  const isLegacy = legacy >= 0;
+  const keepBody = src.slice(isLegacy ? legacy : src.indexOf('const loop = (async () =>'));
+  const endMarker = isLegacy ? 'keep();' : '})().catch(';
+  const keepFn = keepBody.slice(0, keepBody.indexOf(endMarker));
   check('保活点击 保活循环调用判定函数', /runKeepAliveRound\(page/.test(keepFn), keepFn.slice(0, 120));
   // 盲点的形状是：循环体内拿到 OVERLAYS 列表并逐个 dispatchEvent。
   // 循环体里唯一允许的点击是「新评论按钮」（它不是确认框，属既有安全行为）。
