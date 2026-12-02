@@ -913,6 +913,9 @@ export class DouyinDomain {
     const k = this.key(identity, accountId, 'popup');
     if (this.tasks.get(k)?.isRunning()) return ok({ already: true });
     let index = -1, round = 0;
+    // 点名并发/代次：jumpDepth 保证只有全部点名结束才恢复轮播；activeJumpEpoch 标记最新代次（P2-1）
+    let jumpDepth = 0, activeJumpEpoch = 0;
+    const jumpControllers = new Set(); // 在途点名的 controller，供 stop 中止（P2-1）
     // 记录「当前真正在讲解的商品」：只由 performPopup 成功置位、收尾/被取消后清空。
     // 停止时按它取消，绝不用 index 猜（index=-1 时旧实现会去取消 queue[0]，误杀用户手动开的讲解）。
     let activeItem = null;
@@ -924,11 +927,18 @@ export class DouyinDomain {
       logger: this.logger,
       // 「空档」必须真的进入调度间隔：旧实现让 gapMs 只影响「要不要取消」，
       // 实际两轮之间恒为 1 秒（createIntervalTask 的默认值），用户设 5000ms 也无效。
-      // gapMs=0 表示「不取消当前讲解、立即切下一个」，用 1ms 间隔表达连续切换。
-      getConfig: () => ({
-        ...config,
-        scheduler: { interval: Math.max(1, Number.isFinite(config?.gapMs) && config.gapMs >= 0 ? config.gapMs : FALLBACK_GAP_MS) },
-      }),
+      getConfig: () => {
+        // 单品空档优先（P2-1）：sequential 下预知下一轮将选中的商品，用它的 gapMs；
+        // 否则退回全局 config.gapMs，再兜底 FALLBACK_GAP_MS；最小 1ms 保护不突破全局下限。
+        const loopMode = config.loopMode || 'sequential';
+        let g;
+        if (loopMode === 'sequential' && queue.length) {
+          const next = queue[(index + 1) % queue.length];
+          if (next && Number.isFinite(next.gapMs) && next.gapMs >= 0) g = next.gapMs;
+        }
+        if (g === undefined) g = Number.isFinite(config?.gapMs) && config.gapMs >= 0 ? config.gapMs : FALLBACK_GAP_MS;
+        return { ...config, scheduler: { interval: Math.max(1, g) } };
+      },
       execute: async (signal, cfg) => {
         // 越过过去的执行一律跳过（点名/跳转已接手页面）
         if (signal?.aborted) return fail(Abort());
@@ -981,6 +991,8 @@ export class DouyinDomain {
       // 停止清理：只取消「确实在讲解」的那一件，并且走页面锁 + 5 秒上限。
       // 失败要抛出（由 createIntervalTask 记录 stopCleanupFailed），不能悄悄当作已停干净。
       onStop: async () => {
+        // 停止必须中止在途点名：否则用户点停止后，点名仍会跑完 90s 并继续点击（P2-1）
+        for (const c of jumpControllers) { try { c.abort(); } catch {} }
         const target = activeItem;
         activeItem = null;
         if (!target) return;
@@ -997,8 +1009,11 @@ export class DouyinDomain {
       // 抢占当前轮播：递增代次使在飞轮播的收尾作废，并「暂停」而不是立刻起新一轮——
       // 旧实现用 updateConfig()，新 tick 会立刻和点名抢同一把页面锁，可能先讲一次别的商品。
       const myEpoch = gate.bumpJump();
+      activeJumpEpoch = myEpoch; // 最新点名代次：只有它结束时才恢复轮播（P2-1）
+      jumpDepth += 1;
       task.suspend();
       const controller = new AbortController();
+      jumpControllers.add(controller); // 登记：stop 时一并中止（P2-1）
       const timer = setTimeout(() => controller.abort(), 90000);
       try {
         const r = await withPageLock(() => performJump({
@@ -1006,6 +1021,8 @@ export class DouyinDomain {
           performPopup: this.deps.performPopup, cancelPopup: this.deps.cancelPopup,
           emit: this.emit, identity, accountId, logger: this.logger,
         }));
+        // 被 stop 中止：立即以 Abort 收尾，不再执行后续点击、不写回结果（P2-1）
+        if (controller.signal.aborted || (r && r.error && isAbort(r.error))) return fail(Abort());
         if (jumpIsPreempted(myEpoch, gate)) return fail(new Error('点名被新的操作抢占，已作废'));
         if (isOk(r)) {
           index = r.value.position - 1;
@@ -1016,7 +1033,11 @@ export class DouyinDomain {
         return r;
       } finally {
         clearTimeout(timer);
-        task.resume(); // 点名结束才恢复轮播（index/round 已在成功分支更新）
+        jumpControllers.delete(controller);
+        jumpDepth -= 1;
+        // 只有全部点名都结束、且本次代次未被更新的点名抢占时才恢复轮播（P2-1）：
+        // 旧实现每次 finally 无条件 resume，导致并发点名时先完成的那个提前恢复轮播。
+        if (jumpDepth === 0 && myEpoch === activeJumpEpoch) task.resume();
       }
     };
     this.tasks.set(k, task);
