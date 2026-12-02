@@ -5,6 +5,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取，断言不变
 import { fileURLToPath } from 'node:url';
 import { DouyinDomain } from '../miniapp/node/lib/domain.mjs';
 import { listAvailable, removeGoods } from '../miniapp/node/lib/shelf.mjs';
@@ -246,7 +247,7 @@ const makeDomain = async (deps = {}) => {
 }
 // ===== Phase 3：前端防连点 / 实时刷新 / 多账号（P0-11/12/13）=====
 {
-  const appSrc = readFileSync(path.resolve(LIB, '..', '..', 'client', 'app.js'), 'utf8');
+  const appSrc = clientSource(); // 取法变更：原为 readFileSync(app.js)，现按 server 顺序拼接分片
   // P0-11：syncTaskUi 保留忙碌态 + 红包发送前消耗 token
   check('P0-11 忙碌态不被 syncTaskUi 覆写', /start\.disabled = Boolean\(why\) \|\| start\.dataset\.busy === '1'/.test(appSrc));
   check('P0-11 红包发送前立即消耗 token 并禁用', /const token = rpToken;[\s\S]*?rpToken = null;[\s\S]*?btn-rp-send'\)\.disabled = true;[\s\S]*?api\('\/api\/redpacket\/send'/.test(appSrc));

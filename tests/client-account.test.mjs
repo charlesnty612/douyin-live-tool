@@ -6,12 +6,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取，断言不变
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const JS = path.resolve(HERE, '../miniapp/client/app.js');
 const HTML = path.resolve(HERE, '../miniapp/client/index.html');
-const source = fs.readFileSync(JS, 'utf8');
+const source = clientSource(); // 取法变更：原为 readFileSync(app.js)，现按 server 顺序拼接分片
 const html = fs.readFileSync(HTML, 'utf8');
 
 let pass = 0;

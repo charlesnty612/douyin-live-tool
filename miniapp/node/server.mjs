@@ -137,7 +137,10 @@ export async function start(context) {
   };
 
   const clientHtml = await readFile(join(context.pluginRoot, 'miniapp/client/index.html'));
-  const clientJs = await readFile(join(context.pluginRoot, 'miniapp/client/app.js'));
+  // 前端已按能力拆成 api.mjs + views/*.mjs + 瘦入口 app.js；server 按固定顺序拼回单一 /app.js，
+  // 对浏览器 URL（/app.js）与行为零变更。顺序即原 app.js 自上而下的顺序，见 tests/_client-source.mjs。
+  const CLIENT_PARTS = ['views/state.mjs','api.mjs','views/common.mjs','views/auth.mjs','views/popup.mjs','views/comment.mjs','views/shelf.mjs','views/ai.mjs','views/realtime.mjs','views/live.mjs','views/redpacket.mjs','app.js'];
+  const clientJs = (await Promise.all(CLIENT_PARTS.map(f => readFile(join(context.pluginRoot, 'miniapp/client', f))))).join('');
   const clientCss = await readFile(join(context.pluginRoot, 'miniapp/client/app.css'));
 
   async function handle(req, res) {

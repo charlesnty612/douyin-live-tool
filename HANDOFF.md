@@ -40,5 +40,13 @@
 - 测试取法变更 1 处：`code-review-round2.test.mjs` domSrc 拼接再加 services/ai.mjs；P1-4 断言文本与语义未改。
 - 基线随步收紧：domain.mjs 667 → 612 实测值。结构门禁 PASS；全量 35/1086/0/0。
 
+## 第四步-b（前端拆分）— 已完成
+- app.js 1398 行按原顺序纯拆成 12 个分片：`views/state.mjs`(174) / `api.mjs`(94，所有 fetch 与错误归一) / `views/common.mjs`(31) / `views/auth.mjs`(338) / `views/popup.mjs`(46) / `views/comment.mjs`(86) / `views/shelf.mjs`(92) / `views/ai.mjs`(190) / `views/realtime.mjs`(151) / `views/live.mjs`(70) / `views/redpacket.mjs`(73) / 瘦入口 `app.js`(64)。拼接字节与原 app.js 完全一致（仅每片顶部加了一行 `//` 说明注释）。
+- server.mjs 按固定顺序把分片拼回单一 `/app.js` 响应：URL、事件名、字段、文案零变更，浏览器行为不变，无构建步骤。
+- logs/stats 在此步落成前端能力：运行日志在 api.mjs（setStatus/setError/logLine/runlog 归一），统计/任务状态在 views/realtime.mjs（renderStatusBar/syncTaskUi）与 views/ai.mjs（AI stats 展示）——与上一步取证结论一致。
+- 基线随步收紧：app.js 1398 → 64；新增 clientMaxLines=700，登记 api.mjs 与 views/*.mjs 单文件上限。
+- 测试取法变更 3 处（断言文本/语义均未改）：新增 `tests/_client-source.mjs` 按 server 顺序拼接前端源码；`client-account.test.mjs`、`markup.test.mjs`、`code-review-round2.test.mjs` 的源码取法由单读 app.js 改为 `clientSource()`（拼接源）。P0-11/12/13、$() id 校验、账号回填断言全部保持原样。
+- 结构门禁 PASS；全量 35/1086/0/0。
+
 ## 后续步骤
-第四步-b：前端拆 app.js 成 api.mjs + views/ + 瘦入口，下调 app.js 基线并登记新文件单文件上限。
+无。domain.mjs 612 行（目标 ≤600）；剩余未搬内容见最终汇报。

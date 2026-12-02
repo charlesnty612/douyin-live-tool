@@ -4,12 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { clientSource } from './_client-source.mjs'; // 取法：前端已拆片，改从拼接源读取，断言不变
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HTML = path.resolve(HERE, '../miniapp/client/index.html');
 const JS = path.resolve(HERE, '../miniapp/client/app.js');
 const html = fs.readFileSync(HTML, 'utf8');
-const js = fs.readFileSync(JS, 'utf8');
+const js = clientSource(); // 取法变更：原为 readFileSync(app.js)，现按 server 顺序拼接分片
 
 let pass = 0;
 const fails = [];

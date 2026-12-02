@@ -31,6 +31,10 @@ if (!Number.isInteger(baseline.serviceMaxLines)) {
   console.error('STRUCTURE FAIL: 基线文件缺少 serviceMaxLines');
   process.exit(1);
 }
+if (!Number.isInteger(baseline.clientMaxLines)) {
+  console.error('STRUCTURE FAIL: 基线文件缺少 clientMaxLines');
+  process.exit(1);
+}
 
 // 与 wc -l 同口径：末尾换行不额外算一行。
 function lineCount(file) {
@@ -50,6 +54,13 @@ function check(name, current, baseline, { upper = true } = {}) {
 check('domain.mjs 行数', lineCount(DOMAIN), MAX['miniapp/node/lib/domain.mjs']);
 // 2) 前端单文件 app.js 行数：同上。
 check('app.js 行数', lineCount(APP), MAX['miniapp/client/app.js']);
+
+// 2b) 前端拆分文件登记进单文件上限 clientMaxLines：client/api.mjs 与 client/views/*.mjs 逐文件卡。
+const CLIENT_API = path.join(ROOT, 'miniapp/client/api.mjs');
+if (existsSync(CLIENT_API)) check('client/api.mjs 行数', lineCount(CLIENT_API), baseline.clientMaxLines);
+const VIEWS = path.join(ROOT, 'miniapp/client/views');
+const viewFiles = existsSync(VIEWS) ? readdirSync(VIEWS).filter((f) => f.endsWith('.mjs')) : [];
+for (const f of viewFiles) check('view ' + f + ' 行数', lineCount(path.join(VIEWS, f)), baseline.clientMaxLines);
 
 // 3) 单服务文件 ≤ 700 行（lib/services/ 下；目录不存在则 0 个文件，自然通过）。
 // 4) lib/services/ 下服务之间不得互相 import（只能依赖 ports / 纯工具）。
