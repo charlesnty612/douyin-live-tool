@@ -84,6 +84,14 @@ export class DouyinDomain {
     // 已停过的任务键：用来区分「本来就没在跑」与「刚刚已经停过」，
     // 两者都不能报成成功，但错误文案要能让用户判断该做什么。
     this.stoppedTaskKeys = new Set();
+    // 连接/授权的单飞与状态机：
+    //   flights      key -> 在途 connect token（同一账号同时只允许一条连接链）
+    //   connectStates key -> disconnected / connecting / authorizing / connected / failed
+    //   runtimeEpoch 全局代次：断开/清除/切身份时递增，在途 connect/authorize 发现过期立即收尾
+    //                —— 绝不把已作废的链的结果写回 runtime 或 accounts。
+    this.flights = new Map();
+    this.connectStates = new Map();
+    this.runtimeEpoch = 0;
     this.disposed = false;
   }
 
@@ -297,64 +305,71 @@ export class DouyinDomain {
     }
   }
 
-  // 显式切换活动身份：有任务/授权时默认拒绝并说明，force 才停掉旧身份
-  async switchIdentity(identity, accountId, { force = false } = {}) {
-    try { requireIdentityDef(identity); }
-    catch (e) { return this.failResult(e?.message || '身份无效'); }
-    const active = this.activeIdentity();
-    if (active === identity) {
-      const accountChanged = this.state.runtime.accountId !== accountId;
-      await this.keepOnlySession(identity, this.sessionKey(identity, accountId));
-      this.state.runtime.accountId = accountId;
-      // 换账号等于换发送目标：旧账号的待确认回复一律作废
-      const discarded = accountChanged ? this.ai?.discardPending?.('account-switched') || 0 : 0;
-      await this.publish();
-      return ok({ switched: false, active: identity, accountId, already: true, discardedPending: discarded });
+  // 在途连接/授权单飞表：同一「身份::账号」同时只允许一条链，
+  // 连点连接或连接中断开都不会出现两条 async 链互相覆盖 runtime 状态。
+  flightOf(key) { return this.flights.get(key) || null; }
+  connectStateOf(identity, accountId) {
+    return this.connectStates.get(this.sessionKey(identity, accountId)) || 'disconnected';
+  }
+  setConnectState(key, state) {
+    const prev = this.connectStates.get(key) || 'disconnected';
+    if (prev === state) return;
+    this.connectStates.set(key, state);
+    this.emit('connect-state', { key, state, previous: prev });
+  }
+  // 该账号正在跑的任务/授权（阻断项的统一来源）
+  runningTasksOf(identity, accountId) {
+    const out = [];
+    const prefix = this.sessionKey(identity, accountId) + ':';
+    for (const [k, t] of this.tasks.entries()) {
+      if (k.startsWith(prefix) && t.isRunning()) out.push({ kind: 'task', type: k.slice(k.lastIndexOf(':') + 1) });
     }
-    if (!active) {
-      this.state.runtime.identity = identity;
-      this.state.runtime.accountId = accountId;
-      await this.publish();
-      this.emit('identity', { from: null, to: identity, active: identity });
-      return ok({ switched: true, from: null, active: identity, accountId, stopped: [] });
-    }
-    const blockers = this.blockersFor(active);
-    if (blockers.length && !force) {
-      const msg = `当前活动身份是${IDENTITY_DEFS[active].fullLabel}，还有未结束的操作：${this.describeBlockers(blockers)}。请先停止/取消，再切换`;
-      return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers }));
-    }
-    // 清理旧身份：任务 → 授权 → 会话 → AI 绑定
-    await this.stopAllOfIdentity(active);
-    // 切换身份 = 换中控台与换账号：旧身份的探测/遮挡/红包快照一律失效，
-    // 绝不允许"切回来再发"（与 AI 候选作废同一口径）
-    this.stopAllLiveWatchers();
+    if (this.authControllers.has(this.sessionKey(identity, accountId))) out.push({ kind: 'authorize' });
+    return out;
+  }
+  // 账号级清理：任务 → 探测 → 遮挡轮询 → AI 绑定 → 红包 token → 评论分区 → 会话。
+  // switchIdentity / ensureActive / connect 换账号都走这一条，避免「各处各清一半」。
+  async teardownAccount(identity, accountId, { closeSession = true, reason = 'account-switched' } = {}) {
+    const key = this.sessionKey(identity, accountId);
+    // 在途授权必须一起中止，否则授权完成后会重新写回账号/profile
+    const auth = this.authControllers.get(key);
+    if (auth) { try { auth.abort(); } catch {} }
+    await this.stopAllFor(identity, accountId);
+    this.stopLiveWatcherKey(this.liveKeyOf(identity, accountId));
     this.stopAllObstacles();
-    const discardedRedPackets = this.discardRedPackets('identity-switched');
-    for (const [k, c] of [...this.authControllers.entries()]) {
-      if (!k.startsWith(`${active}::`)) continue;
-      try { c.abort(); } catch {}
+    if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === accountId) {
+      try { this.ai.stop(); } catch {}
     }
-    await this.closeSessionsOf(active);
-    if (this.ai.bind?.identity === active) { try { this.ai.stop(); } catch {} }
-    // 切换活动身份 = 换中控台：旧身份的待确认回复随切换作废并清空，
-    // 不允许「切回来再发」这种跨身份滞留（用户 2026-12-01 明确）。
-    const discardedPending = this.ai?.discardPending?.('identity-switched') || 0;
-    this.state.runtime.identity = identity;
-    this.state.runtime.accountId = accountId;
-    this.state.runtime.connected = false;
-    this.state.runtime.authorized = false;
-    this.state.runtime.accountName = '';
-    await this.publish();
-    this.emit('identity', { from: active, to: identity, active: identity, stopped: blockers, discardedPending, discardedRedPackets });
-    return ok({ switched: true, from: active, active: identity, accountId, stopped: blockers, discardedPending, discardedRedPackets });
+    const discardedRedPackets = this.discardRedPacketsFor(identity, accountId, reason);
+    const discardedPending = this.ai?.discardPending?.(reason) || 0;
+    this.dropListenerPartition(identity, accountId);
+    if (closeSession) await this.runtime.closeSession(key);
+    return { discardedPending, discardedRedPackets };
+  }
+  // 连接/授权失败后按「实际会话状态」复位运行态：绝不留下「说已连接、实际没页面」的假连接。
+  async resetConnectStateAfterFailure(identity, accountId, message, state = 'failed', code = null) {
+    const key = this.sessionKey(identity, accountId);
+    const s = this.sessionOf(identity, accountId);
+    const alive = Boolean(s && s.page && !s.page.isClosed?.() && !s.context?.isClosed?.());
+    const isActive = this.activeIdentity() === identity && this.activeAccountId() === accountId;
+    if (isActive) {
+      this.state.runtime.connected = false;
+      if (!alive) {
+        this.state.runtime.authorized = false;
+        this.state.runtime.accountName = '';
+      }
+    }
+    this.setConnectState(key, state);
+    return this.failResult(message, code);
   }
 
-  // authorize/connect 前确保「这次操作的身份」就是活动身份
-  async ensureActive(identity, accountId) {
+  // authorize/connect 前确保「这次操作的身份 + 账号」就是活动身份与活动账号。
+  // 只在真的需要切换时才走 switchIdentity（它负责 409 阻断与清理）。
+  async ensureActive(identity, accountId, { force = false } = {}) {
     const active = this.activeIdentity();
-    if (!active || active === identity) return { ok: true };
-    const r = await this.switchIdentity(identity, accountId, { force: false });
-    if (!isOk(r)) return { ok: false, message: r.error.message };
+    if (active === identity && this.activeAccountId() === accountId) return { ok: true };
+    const r = await this.switchIdentity(identity, accountId, { force });
+    if (!isOk(r)) return { ok: false, message: r.error.message, code: r.error.code };
     return { ok: true, switched: true };
   }
   // 业务动作守卫：只能操作当前活动身份，绝不串到另一身份
@@ -391,11 +406,20 @@ export class DouyinDomain {
   setTaskState(identity, accountId, type, status, extra = {}) {
     const k = this.key(identity, accountId, type);
     this.state.runtime.tasks[k] = status;
+    // 记住「停过」：再次点停止时要能区分「刚刚已停」与「从来没跑过」，两者都不能报成成功
     if (status === 'running') this.stoppedTaskKeys.delete(k);
     else if (status === 'stopped') this.stoppedTaskKeys.add(k);
     this.emit('task', { identity, accountId, type, status, ...extra });
   }
-  failResult(message) { this.state.runtime.lastError = message; this.emit('error', { message }); return fail(new Error(message)); }
+  // code 必须能透传：前端/路由要按 code 区分「需要停止后再操作」「已失效」等状态，
+  // 只留 message 会让调用方只能靠中文文案猜（文案一改即失效）。
+  failResult(message, code) {
+    this.state.runtime.lastError = message;
+    this.emit('error', { message, code: code || null });
+    const e = new Error(message);
+    if (code) e.code = code;
+    return fail(e);
+  }
   // 发送结果未确认：不算已发送、也不重试。带 code 让客户端能把它显示成「待人工核查」而不是成功
   sendUnconfirmed(message) {
     const e = new Error(message);
@@ -404,68 +428,139 @@ export class DouyinDomain {
     return fail(e);
   }
 
-  // ===== 授权登录 =====
-  async connect(identity, accountId, { headless = false } = {}) {
+  // 显式切换活动身份/账号：有任务/授权时默认拒绝并说明，force 才停掉旧的
+  async switchIdentity(identity, accountId, { force = false } = {}) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const active = this.activeIdentity();
+    const curAccount = this.activeAccountId();
+    if (active === identity && curAccount === accountId) {
+      return ok({ switched: false, active: identity, accountId, already: true, discardedPending: 0 });
+    }
+    // 同身份换账号：与跨身份切换同一套清理（旧实现只改 state，任务/AI/探测全留在旧账号）
+    if (active === identity) {
+      const blockers = this.runningTasksOf(identity, curAccount);
+      if (blockers.length && !force) {
+        const msg = `账号 ${curAccount} 还有未结束的操作：${this.describeBlockers(blockers)}。请先停止/取消，或用 force 停止后再切换`;
+        return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers }));
+      }
+      this.runtimeEpoch += 1; // 作废在途 connect/authorize
+      const t = await this.teardownAccount(identity, curAccount, { reason: 'account-switched' });
+      this.state.runtime.accountId = accountId;
+      this.state.runtime.connected = false;
+      this.state.runtime.authorized = false;
+      const acc = this.findAccount(identity, accountId);
+      this.state.runtime.accountName = acc?.name || '';
+      await this.publish();
+      this.emit('identity', { from: identity, to: identity, active: identity, accountChanged: true, fromAccountId: curAccount, ...t });
+      return ok({ switched: true, from: identity, active: identity, accountId, accountChanged: true, fromAccountId: curAccount, ...t });
+    }
+    if (!active) {
+      this.runtimeEpoch += 1;
+      this.state.runtime.identity = identity;
+      this.state.runtime.accountId = accountId;
+      const acc = this.findAccount(identity, accountId);
+      this.state.runtime.accountName = acc?.name || '';
+      await this.publish();
+      this.emit('identity', { from: null, to: identity, active: identity });
+      return ok({ switched: true, from: null, active: identity, accountId, stopped: [] });
+    }
+    const blockers = this.blockersFor(active);
+    if (blockers.length && !force) {
+      const msg = `当前活动身份是${IDENTITY_DEFS[active].fullLabel}，还有未结束的操作：${this.describeBlockers(blockers)}。请先停止/取消，再切换`;
+      return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers }));
+    }
+    // 清理旧身份：任务 → 探测 → 遮挡 → 红包 → 授权 → 会话 → AI
+    this.runtimeEpoch += 1;
+    await this.stopAllOfIdentity(active);
+    this.stopAllLiveWatchers();
+    this.stopAllObstacles();
+    const discardedRedPackets = this.discardRedPackets('identity-switched');
+    for (const [k, c] of [...this.authControllers.entries()]) {
+      if (!k.startsWith(`${active}::`)) continue;
+      try { c.abort(); } catch {}
+    }
+    await this.waitAuthIdle();
+    await this.closeSessionsOf(active);
+    if (this.ai?.bind?.identity === active) { try { this.ai.stop(); } catch {} }
+    // 切换活动身份 = 换中控台：旧身份的待确认回复随切换作废并清空，
+    // 不允许「切回来再发」这种跨身份滞留（用户 2026-12-01 明确）。
+    const discardedPending = this.ai?.discardPending?.('identity-switched') || 0;
+    this.state.runtime.identity = identity;
+    this.state.runtime.accountId = accountId;
+    this.state.runtime.connected = false;
+    this.state.runtime.authorized = false;
+    this.state.runtime.accountName = '';
+    await this.publish();
+    this.emit('identity', { from: active, to: identity, active: identity, stopped: blockers, discardedPending, discardedRedPackets });
+    return ok({ switched: true, from: active, active: identity, accountId, stopped: blockers, discardedPending, discardedRedPackets });
+  }
+
+  // 连接中控台：单飞 + 幂等 + 失败必复位。
+  // 已连接且页面健康时直接返回（不再 reload 正在使用的页面，也不会打断在跑的任务）。
+  async connect(identity, accountId, { headless = false, force = false } = {}) {
     if (this.disposed) return this.failResult('服务已释放');
-    // 平台不支持时先给明确提示：不要等启动浏览器才抛「未找到 Chromium/Chrome/Edge」
     const pe = platformSupportError(this.platform);
     if (pe) return this.failResult(pe);
     let def;
     try { def = requireIdentityDef(identity); }
     catch (e) { return this.failResult(e?.message || '身份无效'); }
-    // 单活动身份：切到另一身份前，旧身份不得有任务或进行中的授权
-    const gate = await this.ensureActive(identity, accountId);
-    if (!gate.ok) return this.failResult(gate.message);
-    // 同身份换账号 = 换发送目标。先停旧账号的全部任务/订阅/开播探测，
-    // 停掉绑在旧账号上的 AI 并作废旧候选；同账号重连/刷新一律不动。
-    const prevAcct = this.state.runtime.accountId;
-    const sameIdentity = this.state.runtime.identity === identity;
-    const accountChanged = Boolean(sameIdentity && prevAcct && prevAcct !== accountId);
-    if (accountChanged) {
-      await this.stopAllFor(identity, prevAcct);
-      this.stopLiveWatcherKey(this.liveKeyOf(identity, prevAcct));
-      if (this.ai?.bind && this.ai.bind.identity === identity && this.ai.bind.accountId === prevAcct) {
-        // 先 stop（generation++），在途生成的结果不会再落回候选
-        try { this.ai.stop(); } catch {}
+    const key = this.sessionKey(identity, accountId);
+    if (this.flights.has(key)) return fail(Object.assign(new Error('该账号正在连接中，请等待完成或先断开'), { code: 'BUSY' }));
+    if (this.authControllers.has(key)) return fail(Object.assign(new Error('该账号正在扫码授权中，请等待完成或先取消授权'), { code: 'BUSY' }));
+    const token = { kind: 'connect', epoch: this.runtimeEpoch };
+    this.flights.set(key, token);
+    this.setConnectState(key, 'connecting');
+    try {
+      const gate = await this.ensureActive(identity, accountId, { force });
+      if (!gate.ok) return this.resetConnectStateAfterFailure(identity, accountId, gate.message, 'failed', gate.code);
+      token.epoch = this.runtimeEpoch; // ensureActive 内的主动切换不算「被取消」
+      const existing = this.sessionOf(identity, accountId);
+      const healthy = Boolean(existing && existing.page && !existing.page.isClosed?.() && !existing.context?.isClosed?.());
+      if (healthy && this.state.runtime.connected && this.activeIdentity() === identity && this.activeAccountId() === accountId) {
+        this.setConnectState(key, 'connected');
+        return ok({ identity, accountId, name: this.state.runtime.accountName, controlUrl: def.controlUrl, already: true });
       }
-      const discardedPending = this.ai?.discardPending?.('account-switched') || 0;
-      this.emit('identity', { from: identity, to: identity, active: identity, accountChanged: true, fromAccountId: prevAcct, discardedPending });
-    }
-    const sk = this.sessionKey(identity, accountId);
-    // 连接失败后状态必须自洽：已经拆掉旧账号时，不能再显示「旧账号已连接」
-    const failConnect = async (msg) => {
-      if (accountChanged) {
-        this.state.runtime.connected = false;
-        this.state.runtime.accountId = null;
-        this.state.runtime.accountName = '';
-        this.state.runtime.authorized = false;
-        await this.publish();
+      // 目标账号有在跑的任务：刷新页面会打断它们，必须由用户显式确认
+      const running = this.runningTasksOf(identity, accountId).filter(b => b.kind === 'task');
+      if (running.length && !force) {
+        const msg = `账号 ${accountId} 还有在跑的任务：${this.describeBlockers(running)}。重新连接会刷新中控台页面并打断它们，请先停止或用「停止并连接」`;
+        this.setConnectState(key, 'failed');
+        return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers: running }));
       }
-      return this.failResult(msg);
-    };
-    const r = await this.runtime.getSession(sk, { headless });
-    if (!isOk(r)) return failConnect(r.error.message);
-    const { page } = r.value;
-    // 按身份打开并校验各自中控台；跨身份地址不会被判成功
-    const guard = await this.deps.connectPage(page, undefined, { identity });
-    if (!isOk(guard)) {
-      await this.runtime.closeSession(sk);
-      return failConnect(guard.error.message);
+      if (running.length && force) await this.stopAllFor(identity, accountId);
+      const r = await this.runtime.getSession(key, { headless });
+      if (!isOk(r)) return this.resetConnectStateAfterFailure(identity, accountId, r.error.message);
+      if (token.epoch !== this.runtimeEpoch) { await this.runtime.closeSession(key); return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' })); }
+      const { page } = r.value;
+      // 按身份打开并校验各自中控台；跨身份地址不会被判成功
+      const guard = await this.deps.connectPage(page, undefined, { identity });
+      if (!isOk(guard)) {
+        await this.runtime.closeSession(key);
+        return this.resetConnectStateAfterFailure(identity, accountId, guard.error.message);
+      }
+      if (token.epoch !== this.runtimeEpoch) {
+        await this.runtime.closeSession(key);
+        return fail(Object.assign(new Error('连接已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
+      }
+      // 同一身份只保留一条会话：换账号即关闭旧会话（登录态保留在磁盘）
+      await this.keepOnlySession(identity, key);
+      const name = await this.deps.getAccountName(page, { identity });
+      const acc = this.upsertAccount(identity, accountId, name.value, def);
+      this.state.runtime.connected = true;
+      this.state.runtime.identity = identity;
+      this.state.runtime.accountId = accountId;
+      this.state.runtime.accountName = acc.name;
+      this.state.runtime.lastError = null;
+      this.setConnectState(key, 'connected');
+      await this.publish();
+      return ok({ identity, accountId, name: acc.name, controlUrl: def.controlUrl });
+    } finally {
+      if (this.flights.get(key) === token) this.flights.delete(key);
     }
-    // 同一身份只保留一条会话：换账号即关闭旧会话（登录态保留在磁盘）
-    await this.keepOnlySession(identity, sk);
-    const name = await this.deps.getAccountName(page, { identity });
-    const acc = this.upsertAccount(identity, accountId, name.value, def);
-    this.state.runtime.connected = true;
-    this.state.runtime.identity = identity;
-    this.state.runtime.accountId = accountId;
-    this.state.runtime.accountName = acc.name;
-    this.state.runtime.lastError = null;
-    await this.publish();
-    return ok({ identity, accountId, name: acc.name, controlUrl: def.controlUrl });
   }
 
-  async authorize(identity, accountId, { timeoutMs } = {}) {
+  async authorize(identity, accountId, { timeoutMs, force = false } = {}) {
     if (this.disposed) return this.failResult('服务已释放');
     const pe = platformSupportError(this.platform);
     if (pe) return this.failResult(pe);
@@ -473,26 +568,36 @@ export class DouyinDomain {
     let def;
     try { def = requireIdentityDef(identity); }
     catch (e) { return this.failResult(e?.message || '身份无效'); }
-    // 单活动身份：切到另一身份前，旧身份不得有任务或进行中的授权
-    const gate = await this.ensureActive(identity, accountId);
-    if (!gate.ok) return this.failResult(gate.message);
-    const sk = this.sessionKey(identity, accountId);
-    if (this.authControllers.has(sk)) {
-      const cur = this.authControllers.get(sk);
+    const key = this.sessionKey(identity, accountId);
+    if (this.authControllers.has(key)) {
+      const cur = this.authControllers.get(key);
       return this.failResult(`该账号正在${cur.identityLabel || '授权'}中，请等待完成或先点「取消授权」`);
     }
     // 同时只允许一个授权窗口（含另一身份），避免两个登录窗口并行
     if (this.authControllers.size > 0) {
       return this.failResult('已有一次扫码授权在进行中，请先完成或点「取消授权」再切换身份');
     }
+    if (this.flights.has(key)) return this.failResult('该账号正在连接中，请等待完成或先断开');
+    const gate = await this.ensureActive(identity, accountId, { force });
+    if (!gate.ok) return this.failResult(gate.message);
+    // 重新授权会新开登录标签并关闭旧中控台页：有任务在跑时必须先停，不能悄悄把页面抽走
+    const running = this.runningTasksOf(identity, accountId).filter(b => b.kind === 'task');
+    if (running.length && !force) {
+      const msg = `账号 ${accountId} 还有在跑的任务：${this.describeBlockers(running)}。重新授权会关闭当前中控台页面并打断它们，请先停止或用「停止并授权」`;
+      return fail(Object.assign(new Error(msg), { code: 'NEED_STOP', blockers: running }));
+    }
+    if (running.length && force) await this.stopAllFor(identity, accountId);
+
     const controller = new AbortController();
     controller.identityLabel = def.label;
     controller.identity = identity;
-    this.authControllers.set(sk, controller);
+    const epoch = this.runtimeEpoch;
+    this.authControllers.set(key, controller);
+    this.setConnectState(key, 'authorizing');
     try {
       // 授权必须可见窗口；会话按「身份+账号」独立分区，达人/商家不共用 cookie
-      const r = await this.runtime.getSession(sk, { headless: false });
-      if (!isOk(r)) return this.failResult(r.error.message);
+      const r = await this.runtime.getSession(key, { headless: false });
+      if (!isOk(r)) return this.resetConnectStateAfterFailure(identity, accountId, r.error.message);
       this.emit('auth', {
         identity, accountId,
         status: 'awaiting_scan',
@@ -506,34 +611,40 @@ export class DouyinDomain {
       const loginR = await this.deps.login(r.value.page, controller.signal, {
         ...(timeoutMs ? { timeoutMs } : {}),
         identity,
-        openTab: (url) => this.runtime.newTab(sk, url),
+        openTab: (url) => this.runtime.newTab(key, url),
       });
+      if (this.runtimeEpoch !== epoch) {
+        // 期间发生了断开/切换：绝不回写账号或 authorization 状态
+        await this.runtime.closeSession(key);
+        return fail(Object.assign(new Error('授权已被取消（期间发生了断开或切换）'), { code: 'ABORTED' }));
+      }
       if (!isOk(loginR)) {
-        await this.runtime.closeSession(sk);
+        await this.runtime.closeSession(key);
         const cancelled = controller.signal.aborted;
         const msg = cancelled ? `已取消${def.label}` : loginR.error.message;
-        this.state.runtime.lastError = msg;
-        await this.publish();
         this.emit('auth', { identity, accountId, status: cancelled ? 'cancelled' : 'failed', label: def.label, message: msg });
-        return this.failResult(msg);
+        return this.resetConnectStateAfterFailure(identity, accountId, msg, cancelled ? 'disconnected' : 'failed');
       }
-      await this.keepOnlySession(identity, sk);
+      await this.keepOnlySession(identity, key);
       // 登录页已换到账号作用域新标签：会话主页面同步过去（等价 browserSession.page = newPage）。
       // 不换的话，后面的「连接中控台 / 弹窗 / 发言」仍会操作那个已被关闭的旧页。
       const authPage = loginR.value && typeof loginR.value === 'object' && loginR.value.page ? loginR.value.page : null;
       if (authPage) r.value.page = authPage;
       const name = await this.deps.getAccountName(r.value.page, { identity });
       const acc = this.upsertAccount(identity, accountId, name.value, def);
-      // 授权成功不等于连上中控台：身份已知，但 connected 需用户再点「连接中控台」按身份校验
+      // 授权成功不等于连上中控台：身份已知，但 connected 必须为 false，
+      // 用户要再点「连接中控台」按身份校验（旧实现在已连接状态重新授权后会残留 connected=true）
       this.state.runtime.identity = identity;
       this.state.runtime.accountId = accountId;
       this.state.runtime.accountName = acc.name;
       this.state.runtime.authorized = true;
+      this.state.runtime.connected = false;
+      this.setConnectState(key, 'disconnected');
       await this.publish();
       this.emit('auth', { identity, accountId, status: 'authorized', label: def.label, name: acc.name });
       return ok({ identity, accountId, name: acc.name, authorizeUrl: def.authorizeUrl });
     } finally {
-      this.authControllers.delete(sk);
+      this.authControllers.delete(key);
     }
   }
 
@@ -562,6 +673,7 @@ export class DouyinDomain {
 
   // 断开：停止全部任务并回收全部会话（这是显式的「全部断开」，不是身份作用域操作）
   async disconnect() {
+    this.runtimeEpoch += 1; // 作废在途 connect/authorize
     // 先中止在途扫码授权：否则断开后授权仍会完成，并重新写回 authorized/账号记录
     this.cancelAllAuth();
     const authIdle = await this.waitAuthIdle();
@@ -617,6 +729,7 @@ export class DouyinDomain {
   async purgeAccount(identity, accountId) {
     try { requireIdentityDef(identity); }
     catch (e) { return this.failResult(e?.message || '身份无效'); }
+    this.runtimeEpoch += 1; // 作废在途 connect/authorize
     const key = this.sessionKey(identity, accountId);
     // 1) 先中止该账号在途授权：授权完成后会重新写回账号与 profile
     const auth = this.authControllers.get(key);
@@ -663,6 +776,7 @@ export class DouyinDomain {
   // 关键：不遍历「当前打开的会话」，而是扫描 browser-profiles 下全部目录——
   // 没打开会话的账号，磁盘登录态同样必须被删掉，否则就是假清除。
   async purgeAll() {
+    this.runtimeEpoch += 1; // 作废在途 connect/authorize
     // 1) 中止全部在途授权并等它们退出（避免授权完成后再写回账号/profile）
     this.cancelAllAuth();
     const authIdle = await this.waitAuthIdle();

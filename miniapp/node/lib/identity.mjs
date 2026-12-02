@@ -107,10 +107,12 @@ export function isControlUrlFor(identity, url) {
   const def = requireIdentityDef(identity);
   if (typeof url !== 'string' || !url) return false;
   if (def.loginUrlRegex.test(url)) return false;
-  if (RISK_OR_ERROR_PATH_PATTERN.test(url)) return false;
   let parsed;
   try { parsed = new URL(url); } catch { return false; }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  // 风控/错误词只对 pathname 判定：中控台 URL 的 query 里常带 login_status、error_code=0
+  // 这类正常字段，对整串匹配会把已经进中控台的页面误杀成「未连接」。
+  if (RISK_OR_ERROR_PATH_PATTERN.test(parsed.pathname)) return false;
   if (parsed.host !== def.controlHost) return false;
   return parsed.pathname.startsWith(def.controlPathPrefix);
 }

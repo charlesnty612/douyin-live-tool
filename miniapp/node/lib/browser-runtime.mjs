@@ -37,13 +37,41 @@ export function platformSupportError(platform = process.platform) {
     '未在 macOS/Linux 上验证过浏览器路径，因此不承诺可用；请在 Windows 上运行 Mini App。';
 }
 
-// 候选 Chromium 可执行文件：优先系统 Chrome / Edge，交由调用方注入覆盖
-export const CHROME_CANDIDATES = [
+// 候选 Chromium 可执行文件：系统级安装 + 用户级安装（%LOCALAPPDATA%），交由调用方注入覆盖。
+// 用户级安装很常见（Chrome 默认装到用户目录），只查 Program Files 会误报「未找到浏览器」。
+const LOCAL_BROWSERS = [
+  ['LOCALAPPDATA', 'Google/Chrome/Application/chrome.exe'],
+  ['LOCALAPPDATA', 'Microsoft/Edge/Application/msedge.exe'],
+];
+export const CHROME_CANDIDATES = Object.freeze([
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-];
+  ...LOCAL_BROWSERS.map(([env, rest]) => {
+    const base = process.env[env];
+    return base ? path.join(base, rest).replace(/\\/g, '/') : null;
+  }).filter(Boolean),
+]);
+
+// 有界等待：单个浏览器上下文关闭卡住时，不能拖死整个退出流程
+const withTimeout = (promise, ms) => new Promise((resolve) => {
+  let timer = null;
+  const done = (v) => { if (timer) { clearTimeout(timer); timer = null; } resolve(v); };
+  timer = setTimeout(() => done(false), ms);
+  timer.unref?.();
+  Promise.resolve(promise).then(() => done(true), () => done(false));
+});
+
+// 会话能否复用：上下文、页面、headless 三者任一不满足都必须重建。
+// 抽成纯函数，回归可直接核对判定（不需要真的拉起浏览器进程）。
+export function sessionNeedsRebuild(existing, headless) {
+  if (!existing) return { rebuild: false, reason: 'none' };
+  if (existing.context?.isClosed?.() === true) return { rebuild: true, reason: 'context-closed' };
+  if (!existing.page || existing.page.isClosed?.() === true) return { rebuild: true, reason: 'page-closed' };
+  if (existing.headless !== headless) return { rebuild: true, reason: 'headless-changed' };
+  return { rebuild: false, reason: 'reuse' };
+}
 
 export class BrowserRuntime {
   constructor({ dataDir, logger, executablePath } = {}) {
@@ -51,7 +79,8 @@ export class BrowserRuntime {
     this.dataDir = dataDir;
     this.logger = logger || { info(){}, warn(){}, error(){} };
     this.executablePath = executablePath || null;
-    this.contexts = new Map(); // accountId -> { context, page, userDataDir }
+    this.contexts = new Map(); // accountId -> { context, page, userDataDir, headless, sessionId }
+    this.sessionSeq = 0;
     this.disposed = false;
   }
   resolveExecutable() {
@@ -120,7 +149,16 @@ export class BrowserRuntime {
   async getSession(accountId, { headless = false } = {}) {
     if (this.disposed) return fail(new Error('运行时已释放'));
     const existing = this.contexts.get(accountId);
-    if (existing && !existing.context.isClosed?.()) return ok(existing);
+    if (existing) {
+      // 复用前必须确认「上下文、页面、可见性」三者都还成立：
+      //   · 上下文已关 → 再用就是在死句柄上 goto；
+      //   · 页面被用户手动关掉 → 同上（旧实现只查 context，会返回死页面）；
+      //   · headless 与本次要求不同 → 扫码需要可见窗口，复用后台窗口会让用户没法扫码。
+      const verdict = sessionNeedsRebuild(existing, headless);
+      if (!verdict.rebuild) return ok(existing);
+      this.logger.info('重建浏览器会话：' + accountId + '（' + verdict.reason + '）');
+      await this.closeSession(accountId);
+    }
     const exe = this.resolveExecutable();
     if (!exe) return fail(new Error('未找到本机 Chromium/Chrome/Edge，请先安装浏览器'));
     // 旧版本用过「纯字符替换」的目录名：先迁移过来，避免升级后登录态看起来丢了
@@ -134,8 +172,12 @@ export class BrowserRuntime {
         viewport: { width: 1280, height: 800 },
       });
       const page = context.pages()[0] || await context.newPage();
-      const session = { context, page, userDataDir: dir, accountId };
-      context.on('close', () => { if (this.contexts.get(accountId) === session) this.contexts.delete(accountId); });
+      // sessionId 让 close 回调只清理「自己这一代」：重建后旧上下文的 close 不能把新会话从池里删掉
+      const session = { context, page, userDataDir: dir, accountId, headless, sessionId: ++this.sessionSeq };
+      context.on('close', () => {
+        const cur = this.contexts.get(accountId);
+        if (cur && cur.sessionId === session.sessionId) this.contexts.delete(accountId);
+      });
       this.contexts.set(accountId, session);
       this.logger.info(`浏览器会话已建立：${accountId}`);
       return ok(session);
@@ -197,7 +239,8 @@ export class BrowserRuntime {
     this.disposed = true;
     const entries = [...this.contexts.values()];
     this.contexts.clear();
-    await Promise.all(entries.map(s => s.context.close().catch(() => {})));
+    // 每个关闭都有界：单个僵尸浏览器进程不能拖死整个退出流程
+    await Promise.all(entries.map(s => withTimeout(s.context.close().catch(() => {}), 1500)));
     this.logger.info('浏览器运行时已释放');
   }
 }

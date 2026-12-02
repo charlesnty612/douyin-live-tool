@@ -292,9 +292,13 @@ try {
   await post('/api/listener/start', { identity: 'talent', accountId: 'default', config: { source: 'control' } });
   listeners.get('talent::default')?.({ content: '还有货吗', nick_name: '丁' });
   check('11b.1 产生候选', await waitFor(() => domain.ai.pending.length === 1), domain.ai.pending.length);
-  const swAcc = await post('/api/identity/switch', { identity: 'talent', accountId: 'other' });
-  check('11b.2 同身份换账号返回作废条数', swAcc.status === 200 && swAcc.body?.data?.discardedPending === 1, swAcc.body);
-  eq('11b.3 换账号后候选清空', domain.ai.pending.length, 0);
+  // 有监听在跑时，同身份换账号默认必须被拦下（不能悄悄停掉用户的任务）
+  const swRefused = await post('/api/identity/switch', { identity: 'talent', accountId: 'other' });
+  check('11b.2 有监听在跑时换账号被 409 NEED_STOP 拦下',
+    swRefused.status === 409 && swRefused.body?.code === 'NEED_STOP', swRefused.body);
+  const swAcc = await post('/api/identity/switch', { identity: 'talent', accountId: 'other', force: true });
+  check('11b.3 显式 force 换账号返回作废条数', swAcc.status === 200 && swAcc.body?.data?.discardedPending === 1, swAcc.body);
+  eq('11b.4 换账号后候选清空', domain.ai.pending.length, 0);
   // 回到 default 便于后续清除用例
   await post('/api/identity/switch', { identity: 'talent', accountId: 'default' });
 

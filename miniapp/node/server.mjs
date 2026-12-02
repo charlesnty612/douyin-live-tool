@@ -118,7 +118,8 @@ export async function start(context) {
   const readPurgeScope = (body) => (body && body.scope === 'all' ? 'all' : 'one');
   const failStatus = (code, fallback = 400) => {
     if (code === 'TASK_NOT_FOUND' || code === 'LIVE_WATCH_NOT_FOUND') return 404;
-    if (code === 'TASK_ALREADY_STOPPED' || code === 'STOP_FAILED' || code === 'ACCOUNT_MISMATCH' || code === 'PURGE_FAILED') return 409;
+    if (code === 'TASK_ALREADY_STOPPED' || code === 'STOP_FAILED' || code === 'ACCOUNT_MISMATCH' || code === 'PURGE_FAILED'
+      || code === 'NEED_STOP' || code === 'BUSY') return 409;
     return fallback;
   };
   const sendFail = (res, r, fallback = 400) => {
@@ -171,7 +172,9 @@ export async function start(context) {
 
       if (req.method === 'POST' && p === '/api/connect') {
         const body = await readBody(req);
-        const r = await domain.connect(readIdentity(body), String(body.accountId || 'default'), { headless: body.headless !== false });
+        const r = await domain.connect(readIdentity(body), String(body.accountId || 'default'), {
+          headless: body.headless !== false, force: body.force === true,
+        });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       // 显式切换活动身份：有任务/授权时返回 409 + 阻断清单，force 才停旧身份
@@ -185,7 +188,9 @@ export async function start(context) {
       if (req.method === 'POST' && p === '/api/authorize') {
         const body = await readBody(req);
         // 扫码授权一律使用可见浏览器窗口；headless 只对已授权的连接/任务生效
-        const r = await domain.authorize(readIdentity(body), String(body.accountId || 'default'), { timeoutMs: Number(body.timeoutMs) || undefined });
+        const r = await domain.authorize(readIdentity(body), String(body.accountId || 'default'), {
+          timeoutMs: Number(body.timeoutMs) || undefined, force: body.force === true,
+        });
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/authorize/cancel') {

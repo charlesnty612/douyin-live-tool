@@ -393,7 +393,16 @@
     // 失败/超时/异常都必须清掉 pendingIdentity，否则界面一直显示「正在授权」，
     // 而服务端其实早就没有在途授权了（再点「取消授权」只会得到「没有进行中的授权」）。
     try {
-      const d = await api('/api/authorize', { identity, accountId: target });
+      let d = await api('/api/authorize', { identity, accountId: target });
+      // 重新授权会关闭当前中控台页面：有任务在跑时服务端拒绝，用户确认后才以 force 重试
+      if (!d.ok && d.code === 'NEED_STOP') {
+        if (!confirm(d.error + '\n\n是否停止这些任务并继续授权？')) {
+          setStatus('auth-status', '已取消授权：任务继续运行');
+          return;
+        }
+        setStatus('auth-status', '正在停止任务并重新打开授权窗口…');
+        d = await api('/api/authorize', { identity, accountId: target, force: true });
+      }
       if (!d.ok) {
         setError('auth-error', d.error);
         setStatus('auth-status', `${identityLabel(identity)}授权未完成`);
@@ -436,13 +445,26 @@
     setStatus('auth-status', d.ok ? `已取消${identityLabel(target)}授权` : '');
     if (!d.ok) setError('auth-error', d.error);
   };
+  // 连接：目标账号有在跑的任务时，服务端返回 409 NEED_STOP（不悄悄刷新页面打断任务）。
+  // 用户确认后才以 force 重试——「停止任务并连接」是一个显式的二次决定。
+  async function requestConnect(identity, target, force) {
+    return api('/api/connect', { identity, accountId: target, headless: $('auth-headless').checked, force: force === true });
+  }
   $('btn-connect').onclick = async () => {
     const identity = requireIdentity();
     if (!identity) return;
     if (!await switchTo(identity)) return;
     const target = targetAccountId();
     setError('auth-error', ''); setStatus('auth-status', `正在连接${identityLabel(identity)}中控台（账号 ${target}）…`);
-    const d = await api('/api/connect', { identity, accountId: target, headless: $('auth-headless').checked });
+    let d = await requestConnect(identity, target, false);
+    if (!d.ok && d.code === 'NEED_STOP') {
+      if (!confirm(d.error + '\n\n是否停止这些任务并继续连接？')) {
+        setStatus('auth-status', '已取消连接：任务继续运行');
+        return;
+      }
+      setStatus('auth-status', '正在停止任务并重新连接…');
+      d = await requestConnect(identity, target, true);
+    }
     if (!d.ok) {
       // 连接失败要用服务端真实状态刷新界面：绝不能继续显示「已连接」
       activeAccountId = null;
@@ -457,7 +479,8 @@
     activeAccountId = d.data?.accountId || target;
     renderAccountDisplay();
     renderIdentityState();
-    setStatus('auth-status', `已连接${identityLabel(activeIdentity)}：${d.data?.name || '抖音账号'}（账号 ${activeAccountId}）`, 'ok');
+    setStatus('auth-status', (d.data?.already ? '已连接（无需重复连接）' : '已连接') +
+      `${identityLabel(activeIdentity)}：${d.data?.name || '抖音账号'}（账号 ${activeAccountId}）`, 'ok');
   };
   $('btn-disconnect').onclick = async () => {
     setError('auth-error', '');

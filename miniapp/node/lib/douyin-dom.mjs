@@ -83,6 +83,22 @@ export const LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 // 单趟「打开中控台 + 双向确认」（对齐 helper.ts connect + judgeConnected）。
 // 判据不变：URL 必须是「本身份」的中控台域 + 路径、不在风控/错误路径上、
 // 不能是登录页；跨身份地址一律判否。
+// 多候选选择器：任一出现即就绪；全部失败/超时才算未就绪。
+// 比「只等一个选择器再吞掉错误」严格：没有任何候选出现时如实返回 false。
+function waitAnySelector(page, selectors, timeoutMs) {
+  return new Promise((resolve) => {
+    const list = (selectors || []).filter(Boolean);
+    if (!list.length) return resolve(false);
+    let remaining = list.length;
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    for (const sel of list) {
+      page.waitForSelector(sel, { timeout: timeoutMs, state: 'attached' })
+        .then(() => finish(true), () => { remaining -= 1; if (remaining === 0) finish(false); });
+    }
+  });
+}
+
 async function connectOnce(page, signal, { timeoutMs, identity, def, selectors }) {
   try {
     // 按身份打开各自中控台：达人 buyin 独立域，商家 fxg 商家链
@@ -93,11 +109,19 @@ async function connectOnce(page, signal, { timeoutMs, identity, def, selectors }
   }
   let hit = null;
   try {
-    // 有界等待：既可能是登录页（未授权），也可能已进入中控台（已授权）
+    // 有界等待：既可能是登录页（未授权），也可能已进入中控台（已授权）。
+    // 竞速里落败的分支仍会跑满自己的超时后才 reject —— 必须各自 catch 掉，
+    // 否则那些 rejection 没有监听者（未捕获拒绝），也不会被这里的 catch 接住。
+    const controlWait = Promise.race(selectors.map(s =>
+      page.waitForSelector(s, { timeout: timeoutMs, state: 'visible' }).then(() => 'control').catch(() => null)));
     hit = await Promise.race([
-      page.waitForURL(def.loginUrlRegex, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }).then(() => 'login'),
-      Promise.race(selectors.map(s => page.waitForSelector(s, { timeout: timeoutMs, state: 'visible' }).then(() => 'control'))),
+      page.waitForURL(def.loginUrlRegex, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }).then(() => 'login').catch(() => null),
+      controlWait,
     ]);
+    if (hit === null) {
+      return fail(new PlatformError('ConnectTimeout',
+        `连接超时：${Math.round(timeoutMs / 1000)} 秒内页面既不在登录页也未进入中控台，平台可能已改版`));
+    }
   } catch (e) {
     if (signal?.aborted || isAbort(e)) return fail(Abort());
     return fail(new PlatformError('ConnectTimeout', `连接超时：${Math.round(timeoutMs / 1000)} 秒内页面既不在登录页也未进入中控台，平台可能已改版`));
@@ -131,10 +155,21 @@ export async function connectPage(page, signal, { timeoutMs = CONNECT_TIMEOUT_MS
   // 用户面对的是一个假连接，弹窗/发言/商品列表全部会打空。
   const after = await connectOnce(page, signal, args);
   if (!isOk(after)) return after;
-  await page.waitForSelector(def.selectors.LOGGED_IN, { timeout: 15000 }).catch(() => {});
+  // 最终 DOM 就绪校验：不能再把失败吞掉只看 URL——URL 对但 DOM 不是中控台时
+  // 用户会拿到一个「已连接」却什么都点不到的页面。
+  // 身份各自有登录态元素与中控台容器，任一出现即视为 DOM 就绪（多候选回退）。
+  const domSelectors = [...new Set([def.selectors.LOGGED_IN, def.selectors.IN_LIVE_CONTROL].filter(Boolean))];
+  const domReady = await waitAnySelector(page, domSelectors, 15000);
   // 等待元素期间页面仍可能再次跳走（SPA 导航）：落定后再判一次 URL
-  return isControlUrlFor(identity, page.url()) ? ok(true) : fail(new PlatformError('NotConnected',
-    `当前页面不是${def.fullLabel}的直播中控台（实际：${page.url()}），请先完成${def.label}`));
+  if (!isControlUrlFor(identity, page.url())) {
+    return fail(new PlatformError('NotConnected',
+      `当前页面不是${def.fullLabel}的直播中控台（实际：${page.url()}），请先完成${def.label}`));
+  }
+  if (!domReady) {
+    return fail(new PlatformError('NotConnected',
+      `页面地址已是${def.fullLabel}中控台，但关键元素 15 秒内没有出现：页面可能未加载完或被弹窗遮挡，请稍后重试`));
+  }
+  return ok(true);
 }
 
 /**
