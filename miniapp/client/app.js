@@ -6,8 +6,88 @@
   // 业务请求一律用活动账号，绝不回退成输入框里的默认值——
   // 否则页面重开后一次「清除登录数据 / 停止任务」就会打到 default，而真正在跑的账号安然无恙。
   let activeAccountId = null;
+  let lastConfigKey = null; // 当前配置作用域（身份::账号），变化时重置表单 dirty
   const targetAccountId = () => (($('auth-account-input') && $('auth-account-input').value) || '').trim() || 'default';
   const accountId = () => activeAccountId || targetAccountId();
+
+  // ---- 配置表单的 dirty 状态与回填 ----
+  // 用户正在编辑的表单绝不被 SSE 回填覆盖（否则刚勾的选项会被服务端旧配置顶掉）；
+  // 只有「没改过」的表单才跟随服务端快照回填。
+  const FORM_DIRTY = { popup: false, comment: false, ai: false, live: false };
+  const markDirty = (form) => { FORM_DIRTY[form] = true; };
+  const clearDirty = (form) => { FORM_DIRTY[form] = false; };
+  const clearAllDirty = () => { for (const k of Object.keys(FORM_DIRTY)) FORM_DIRTY[k] = false; };
+  const FORM_FIELDS = {
+    popup: ['popup-mode', 'popup-display', 'popup-gap'],
+    comment: ['comment-messages', 'comment-random', 'comment-spaces', 'comment-interval'],
+    ai: ['ai-auto', 'ai-rate', 'ai-prompt', 'ai-trigger', 'ai-exclude', 'ai-model'],
+    live: ['live-enabled', 'live-automessage', 'live-autopopup', 'live-autoreply', 'live-reply-source'],
+  };
+  function wireDirtyTracking() {
+    for (const [form, ids] of Object.entries(FORM_FIELDS)) {
+      for (const id of ids) {
+        const el = $(id);
+        if (!el) continue;
+        el.addEventListener('input', () => markDirty(form));
+        el.addEventListener('change', () => markDirty(form));
+      }
+    }
+  }
+  // 统一回填入口：applyState 每次都会调；各 render 自己判断 dirty。
+  // 暴露到 window 是为了让回归能直接驱动「服务端快照 → 表单」这条真实路径。
+  function fillFormsFromState(snap) {
+    if (!snap) return;
+    const saved = savedConfigOf(snap);
+    renderPopupConfig(saved.popup);
+    renderCommentConfig(saved.comment);
+    if (snap.ai) renderAI(snap.ai);
+  }
+  window.fillFormsFromState = fillFormsFromState;
+  window.markFormDirty = markDirty;
+  function currentConfigKey(snap) {
+    const act = (snap && snap.active) || {};
+    const identity = act.identity || activeIdentity;
+    const acc = act.accountId || activeAccountId;
+    if (!identity || !acc) return null;
+    return identity + '::' + acc;
+  }
+  function savedConfigOf(snap) {
+    const key = currentConfigKey(snap);
+    if (!key) return {};
+    return ((snap && snap.configs) || {})[key] || {};
+  }
+  // 商品讲解表单回填（未编辑时）
+  function renderPopupConfig(cfg) {
+    if (!cfg || FORM_DIRTY.popup) return;
+    if (typeof cfg.loopMode === 'string' && ['sequential', 'single', 'random'].includes(cfg.loopMode)) $('popup-mode').value = cfg.loopMode;
+    if (Number.isFinite(cfg.displayMs)) $('popup-display').value = cfg.displayMs;
+    if (Number.isFinite(cfg.gapMs)) $('popup-gap').value = cfg.gapMs;
+    // 已保存的商品队列一并恢复：重开页面后不必重新读取列表也能直接开始（序号只对同一场直播有效）
+    if (Array.isArray(cfg.goodsItems) && cfg.goodsItems.length && goodsItems.length === 0) {
+      const restored = cfg.goodsItems.filter((it) => it && Number.isInteger(it.id) && it.id > 0)
+        .map((it) => (it.name ? { id: it.id, name: it.name } : { id: it.id }));
+      if (restored.length) {
+        goodsItems = restored;
+        renderList('goods-list', goodsItems, (it) => `#${it.id} ${it.name || ''}`);
+        const st = $('popup-status');
+        if (st && !st.textContent) st.textContent = `已恢复上次保存的 ${restored.length} 个商品（序号仅对同一场直播有效，可重新读取列表核对）`;
+      }
+    }
+  }
+  // 自动发言表单回填：话术按「置顶 前缀」还原，避免保存一次就丢掉置顶标记
+  function renderCommentConfig(cfg) {
+    if (!cfg || FORM_DIRTY.comment) return;
+    if (Array.isArray(cfg.messages)) {
+      $('comment-messages').value = cfg.messages
+        .filter((m) => m && typeof m.content === 'string')
+        .map((m) => (m.pinTop ? '置顶 ' : '') + m.content)
+        .join('\n');
+    }
+    if (typeof cfg.random === 'boolean') $('comment-random').checked = cfg.random;
+    if (typeof cfg.extraSpaces === 'boolean') $('comment-spaces').checked = cfg.extraSpaces;
+    const interval = cfg.scheduler && Number(cfg.scheduler.interval);
+    if (Number.isFinite(interval) && interval > 0) $('comment-interval').value = interval;
+  }
   // 活动账号回填规则（纯函数，同时暴露给回归直接核对，沿用 shelfEventText 的先例）：
   //   1) 服务端确认了账号 → 就是它；
   //   2) 只确认了身份、还没连接 → 保留用户填的目标（不清空，否则刚填的标识会被抹掉）；
@@ -539,7 +619,11 @@
         goodsSequences: goodsItems.map(it => it.id),
       },
     });
-    if (!d.ok) { setError('popup-error', d.error); setStatus('popup-status', ''); return; }
+    if (!d.ok) {
+      // 运行中改配置会被拒绝（409 TASK_RUNNING）：文案要说明「本次未保存」，不能只说失败
+      setError('popup-error', d.error); setStatus('popup-status', ''); return;
+    }
+    clearDirty('popup');
     setStatus('popup-status', `已开始讲解（共 ${d.data?.total ?? goodsItems.length} 个商品）`);
   };
   $('btn-popup-stop').onclick = async () => {
@@ -583,6 +667,7 @@
       },
     });
     if (!d.ok) { setError('comment-error', d.error); setStatus('comment-status', ''); return; }
+    clearDirty('comment');
     setStatus('comment-status', '自动发言已启动', 'ok');
   };
   $('btn-comment-stop').onclick = async () => {
@@ -740,11 +825,29 @@
     const hit = aiModelCatalog.find(m => m.providerId === sel.providerId && m.modelId === sel.modelId);
     return (hit && (hit.displayName || hit.modelId)) || (sel.providerId + '/' + sel.modelId);
   }
+  // 模型选项值用「providerId::modelId」这类稳定键，而不是数组下标：
+  // 下标依赖「本次页面是否点过读取模型」，重开页面后下标必错，保存时会静默清空已选模型。
+  const modelKey = (m) => (m && m.providerId && m.modelId ? m.providerId + '::' + m.modelId : '');
   function selectedModel() {
-    const idx = Number($('ai-model').value);
-    const m = Number.isInteger(idx) && idx >= 0 ? aiModelCatalog[idx] : null;
-    if (!m) return null;
-    return { providerId: m.providerId, modelId: m.modelId };
+    const v = String($('ai-model').value || '');
+    const idx = v.indexOf('::');
+    if (idx <= 0) return null;
+    return { providerId: v.slice(0, idx), modelId: v.slice(idx + 2) };
+  }
+  // 保证「服务端已保存的模型」始终有一个可选项：即使本次没点过「读取可用模型」
+  function ensureModelOption(model, { apply = true } = {}) {
+    const sel = $('ai-model');
+    if (!sel) return;
+    const want = modelKey(model);
+    if (!want) return;
+    const keys = [...sel.options].map((o) => o.value);
+    if (!keys.includes(want)) {
+      const opt = document.createElement('option');
+      opt.value = want;
+      opt.textContent = modelLabel(model) + '（已保存）';
+      sel.appendChild(opt);
+    }
+    if (apply) sel.value = want;
   }
   function aiConfig() {
     return {
@@ -760,6 +863,7 @@
     setError('ai-error', ''); setStatus('ai-status', '保存中…');
     const d = await api('/api/ai/config', { config: aiConfig() });
     if (!d.ok) { setError('ai-error', d.error); setStatus('ai-status', ''); return; }
+    clearDirty('ai');
     setStatus('ai-status', '配置已保存');
     renderAI(d.data);
   };
@@ -785,16 +889,21 @@
     const d = await api('/api/ai/models');
     if (!d.ok) { setError('ai-error', d.error); setStatus('ai-status', ''); return; }
     aiModelCatalog = Array.isArray(d.data.models) ? d.data.models : [];
-    const sel = $('ai-model'); sel.innerHTML = '<option value="">Host 默认</option>';
+    const sel = $('ai-model');
+    const keep = sel.value;
+    sel.innerHTML = '<option value="">Host 默认</option>';
     const seen = new Map();
-    aiModelCatalog.forEach((m, i) => {
+    aiModelCatalog.forEach((m) => {
       const label = m.displayName || m.modelId || m.providerId;
       const n = (seen.get(label) || 0) + 1; seen.set(label, n);
       const opt = document.createElement('option');
-      opt.value = String(i);
+      opt.value = modelKey(m);
       opt.textContent = n > 1 ? label + ' · ' + m.providerId : label;
       sel.appendChild(opt);
     });
+    // 保持当前选择（用户可能正在编辑），没有则交给 renderAI 回填已保存模型
+    const keys = [...sel.options].map((o) => o.value);
+    if (keep && keys.includes(keep)) sel.value = keep;
     setStatus('ai-status', `已读取 ${aiModelCatalog.length} 个模型（默认 ${modelLabel(d.data.default)}）`);
   };
   // 切换身份作废待确认回复：文案与列表清空各自独立，便于页面直接核对
@@ -818,6 +927,19 @@
 
   function renderAI(snap) {
     if (!snap) return;
+    // 表单回填：未编辑时跟随服务端快照；正在编辑时只补「已保存模型」这一个选项，
+    // 绝不覆盖用户已输入/已勾选的内容（P1-03 / P1-18）。
+    if (!FORM_DIRTY.ai) {
+      $('ai-auto').checked = snap.autoSend === true;
+      const rate = Number(snap.perMinute);
+      $('ai-rate').value = Number.isFinite(rate) && rate > 0 ? rate : 6;
+      $('ai-prompt').value = typeof snap.prompt === 'string' ? snap.prompt : '';
+      $('ai-trigger').value = Array.isArray(snap.triggerKeywords) ? snap.triggerKeywords.join(',') : '';
+      $('ai-exclude').value = Array.isArray(snap.excludeKeywords) ? snap.excludeKeywords.join(',') : '';
+      ensureModelOption(snap.model || null, { apply: true });
+    } else {
+      ensureModelOption(snap.model || null, { apply: false });
+    }
     const bind = snap.bind || null;
     const bindEl = $('ai-bind-state');
     if (bindEl) bindEl.textContent = bind
@@ -947,11 +1069,18 @@
     if (nextAccount !== activeAccountId) activeAccountId = nextAccount;
     renderAccountDisplay();
     renderAccounts(snap);
+    // 配置作用域（身份::账号）变化 = 换了一套配置：清 dirty 并按新作用域回填，
+    // 否则旧账号的编辑内容会被当成新账号的配置提交（跨账号串配置）。
+    const cfgKey = currentConfigKey(snap);
+    if (cfgKey !== lastConfigKey) {
+      lastConfigKey = cfgKey;
+      clearAllDirty();
+    }
+    fillFormsFromState(snap);
     // 业务错误只留在它自己的操作页与运行日志里，不再长期挂在中控台的红色告警上
     // （历史错误也只作日志说明，不伪装成本次连接的告警）
     if (r.lastErrorHistory) logLine('上次会话提示：' + r.lastErrorHistory, 'warn');
     if (r.lastError) logLine(r.lastError, 'err');
-    if (snap.ai) renderAI(snap.ai);
     if (snap.live) renderLive(snap.live);
     if (snap.redPacket) renderRedPacket(snap.redPacket);
     const list = (snap.listener && snap.listener.recent) || [];
@@ -975,7 +1104,7 @@
     };
   }
   function renderLiveConfig(cfg) {
-    if (!cfg) return;
+    if (!cfg || FORM_DIRTY.live) return;
     $('live-enabled').checked = cfg.enabled === true;
     $('live-automessage').checked = cfg.autoMessage === true;
     $('live-autopopup').checked = cfg.autoPopup === true;
@@ -1012,6 +1141,7 @@
     setError('live-error', ''); setStatus('live-status', '保存中…');
     const d = await api('/api/live/config', { identity: ident(), accountId: accountId(), config: liveConfigFromForm() });
     if (!d.ok) { setError('live-error', d.error); setStatus('live-status', ''); return; }
+    clearDirty('live');
     setStatus('live-status', '编排配置已保存');
   };
   $('btn-live-start').onclick = async () => {
@@ -1124,6 +1254,7 @@
   ].forEach(busyify);
 
   wireFilters();
+  wireDirtyTracking();
   renderStatusBar(null);
   connectSSE();
   // 首屏必须明确「当前没有活动身份、请二选一」，不能留空行让人以为漏了状态

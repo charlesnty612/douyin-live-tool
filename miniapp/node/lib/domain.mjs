@@ -907,6 +907,26 @@ export class DouyinDomain {
     await this.publish();
     return ok({ started: true, total: queue.length, identity, accountId });
   }
+  // 带配置启动（供 /api/popup/start 使用）：先校验，再保存，最后启动。
+  // 顺序铁律（P2-25/P2-30）：
+  //   1) 身份/会话/配置不合法 → 直接失败，绝不先写盘（旧实现先 save 再校验，坏配置会覆盖好的）；
+  //   2) 任务已在运行 → 拒绝覆盖（运行中的任务用的是旧配置，写盘只会「下次重启突然生效」）；
+  //   3) 保存失败 → 不启动（否则任务用内存配置跑起来，重启即丢）。
+  async startPopupWithConfig(identity, accountId, config) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    if (!this.sessionOf(identity, accountId)) return this.failResult('请先连接/授权抖音账号');
+    if (this.tasks.get(this.key(identity, accountId, 'popup'))?.isRunning()) {
+      return this.failResult('商品讲解正在运行：请先停止再修改配置（运行中的任务仍使用旧配置，本次未保存）', 'TASK_RUNNING');
+    }
+    const queue = buildQueue(config);
+    if (!queue.length) return this.failResult('请至少选择一个商品（本次配置未保存）');
+    const saved = await this.saveConfig(identity, accountId, { popup: config });
+    if (!isOk(saved)) return saved;
+    return this.startPopup(identity, accountId, config);
+  }
   // 点名：必须真正定位到用户选中的队列商品并执行真实讲解，不能只发事件改文字
   async jumpTo(identity, accountId, position) {
     try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }
@@ -975,6 +995,23 @@ export class DouyinDomain {
     });
     this.tasks.set(k, task); task.start(); this.refreshObstacle(identity, accountId); await this.publish();
     return ok({ started: true, identity, accountId });
+  }
+  // 带配置启动自动发言：与弹窗同一顺序（校验 → 保存 → 启动），空白话术在第 1 步就被拒，
+  // 不会先把空配置写盘再报错。
+  async startCommentWithConfig(identity, accountId, config) {
+    try { requireIdentityDef(identity); }
+    catch (e) { return this.failResult(e?.message || '身份无效'); }
+    const act = this.assertActive(identity);
+    if (!act.ok) return this.failResult(act.message);
+    if (!this.sessionOf(identity, accountId)) return this.failResult('请先连接/授权抖音账号');
+    if (this.tasks.get(this.key(identity, accountId, 'comment'))?.isRunning()) {
+      return this.failResult('自动发言正在运行：请先停止再修改配置（运行中的任务仍使用旧配置，本次未保存）', 'TASK_RUNNING');
+    }
+    const prepared = prepareMessages(config);
+    if (!isOk(prepared)) return this.failResult(prepared.error.message + '（本次配置未保存）');
+    const saved = await this.saveConfig(identity, accountId, { comment: config });
+    if (!isOk(saved)) return saved;
+    return this.startAutoComment(identity, accountId, config);
   }
   async sendBatch(identity, accountId, messages, count = 1) {
     try { requireIdentityDef(identity); } catch (e) { return this.failResult(e?.message || '身份无效'); }

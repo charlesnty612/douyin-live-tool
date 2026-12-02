@@ -119,7 +119,7 @@ export async function start(context) {
   const failStatus = (code, fallback = 400) => {
     if (code === 'TASK_NOT_FOUND' || code === 'LIVE_WATCH_NOT_FOUND') return 404;
     if (code === 'TASK_ALREADY_STOPPED' || code === 'STOP_FAILED' || code === 'ACCOUNT_MISMATCH' || code === 'PURGE_FAILED'
-      || code === 'NEED_STOP' || code === 'BUSY') return 409;
+      || code === 'NEED_STOP' || code === 'BUSY' || code === 'TASK_RUNNING') return 409;
     return fallback;
   };
   const sendFail = (res, r, fallback = 400) => {
@@ -219,9 +219,8 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/popup/start') {
         const body = await readBody(req);
-        const saved = await domain.saveConfig(readIdentity(body), readAccountId(body), { popup: body.config });
-        if (!isOk(saved)) return sendFail(res, saved);
-        const r = await domain.startPopup(readIdentity(body), readAccountId(body), body.config || {});
+        // 先校验后保存：坏配置不落盘，运行中的任务不被静默改写
+        const r = await domain.startPopupWithConfig(readIdentity(body), readAccountId(body), body.config || {});
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/popup/jump') {
@@ -231,9 +230,7 @@ export async function start(context) {
       }
       if (req.method === 'POST' && p === '/api/comment/start') {
         const body = await readBody(req);
-        const saved = await domain.saveConfig(readIdentity(body), readAccountId(body), { comment: body.config });
-        if (!isOk(saved)) return sendFail(res, saved);
-        const r = await domain.startAutoComment(readIdentity(body), readAccountId(body), body.config || {});
+        const r = await domain.startCommentWithConfig(readIdentity(body), readAccountId(body), body.config || {});
         return isOk(r) ? sendJson(res, 200, { ok: true, data: r.value }) : sendFail(res, r);
       }
       if (req.method === 'POST' && p === '/api/comment/send') {
