@@ -20,5 +20,11 @@
 - 债务 D1 已关闭（见上表）；两处测试只改导入取法，断言语义未改。
 - 结构门禁 5/5 PASS；全量 35/1086/0/0。
 
+## 第三步-a（搬 catalog/shelf 选品与货架编排）— 已完成
+- 新增 `services/catalog.mjs`(254)，纯搬迁：8 个方法 startPopup / startPopupWithConfig / jumpTo / fetchGoods / shelfListAvailable / shelfListLive / shelfAdd / shelfRemove，函数体逐字取自 domain，install 装回实例，调用方零改动。
+- `domain.mjs`：1072 → 834 行（净减 238）；`app.js` 1398 未动。
+- 测试取法变更 1 处：`popup-sequence.test.mjs` 第 100-101 行源码取法由单读 domain.mjs 改为拼接 domain.mjs + services/catalog.mjs；5 条断言文本/语义均未改（仍校验 gate.stillCurrent / shouldCancelAfterDisplay / gate.bumpJump / popup-schedule import / 无 turnEpoch）。
+- 基线随步收紧：domain.mjs 1935 → 834 实测值。结构门禁 PASS；全量 35/1086/0/0。
+
 ## 后续步骤
-第三步搬 catalog/shelf 与 red-packet；第四步搬 ai 与 logs/stats，domain 退成门面。
+第三步-b 搬 red-packet（含夹在 AI 段的 redPacketSnapshot）；第四步搬 ai 与 logs/stats，domain 退成门面；前端拆 api.mjs 与 views/。

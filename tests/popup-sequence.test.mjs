@@ -97,8 +97,11 @@ const check = (name, cond, extra) => {
 
 // ---- 9) domain 必须真的引用这套模块（防止回归成各自维护副本）----
 {
+  // 取法变更（第三步 catalog 坏死搬迁）：popup 编排方法体已迁到 services/catalog.mjs，
+  // 断言语义不变（仍校验「domain 体系真的引用这套模块」），只把源码取法扩展为两文件拼接。
   const domainPath = path.join(HERE, '..', 'miniapp', 'node', 'lib', 'domain.mjs');
-  const src = await fs.readFile(domainPath, 'utf8');
+  const catalogPath = path.join(HERE, '..', 'miniapp', 'node', 'lib', 'services', 'catalog.mjs');
+  const src = (await fs.readFile(domainPath, 'utf8')) + (await fs.readFile(catalogPath, 'utf8'));
   check('domain imports popup-schedule', src.includes("from './popup-schedule.mjs'"));
   check('domain uses gate.stillCurrent', src.includes('gate.stillCurrent('));
   check('domain uses shouldCancelAfterDisplay for gap cancel', src.includes('shouldCancelAfterDisplay({'));
