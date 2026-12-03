@@ -63,6 +63,64 @@ const withTimeout = (promise, ms) => new Promise((resolve) => {
   Promise.resolve(promise).then(() => done(true), () => done(false));
 });
 
+// ===== 登录态落盘自检（D-02）=====
+// 取证（2026-12-03，真实 Chrome + launchPersistentContext，目录用 icacls 拒绝写）：
+//   ① 目录不可写 → launch 阶段直接抛错，文案是
+//      "Failed to create a ProcessSingleton for your profile directory. This usually means that
+//       the profile is already in use by another instance of Chromium."
+//      —— 权限问题被说成「目录已被另一个实例占用」，用户据此只会去关浏览器，永远修不好；
+//      context 未创建，目录里只留下 3 个 Crashpad 空壳目录。
+//   ② 启动成功后才失去写权限 → 浏览器已打开的句柄仍可写，cookie 重启后仍在（不构成静默丢失）。
+//   ③ 目录带只读属性但实际可写 → 正常可写（属性位不是判据）。
+// 所以启动前先做一次真实写入探针；连接后再做一次落盘回执，让「没存下来」可被发现。
+export const PROFILE_NOT_WRITABLE = 'PROFILE_NOT_WRITABLE';
+const PROBE_PREFIX = '.miniapp-write-probe-';
+const PROBE_PAYLOAD = 'persist-probe';
+// 浏览器启动后必然写下的自有文件：缺了说明 profile 没真正落到本机磁盘。
+const PROFILE_MARKERS = ['Local State', 'Default'];
+
+// 真实写入探针：建目录 → 写 → 读回比对 → 删。只认文件系统事实，不看属性位/权限位。
+export async function probeProfileWritable(dir) {
+  const fs = fsPromises();
+  const file = path.join(dir, PROBE_PREFIX + process.pid + '-' + Date.now().toString(36));
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(file, PROBE_PAYLOAD, 'utf8');
+    const back = await fs.readFile(file, 'utf8');
+    if (back !== PROBE_PAYLOAD) return { ok: false, dir, reason: '写入后读回内容不一致' };
+    return { ok: true, dir };
+  } catch (e) {
+    return { ok: false, dir, reason: (e?.code ? e.code + ': ' : '') + (e?.message || String(e)) };
+  } finally {
+    try { await fs.rm(file, { force: true }); } catch {}
+  }
+}
+
+// 可执行提示：路径 + 怎么改权限/换目录。绝不只说「连接失败」。
+export function profileWriteErrorText(dir, reason) {
+  return '登录态目录不可写，已停止启动浏览器：' + dir + '\n原因：' + reason +
+    '\n处理：① 把该目录（及上级 browser-profiles）的写权限交还给当前用户；' +
+    '② 关闭可能锁定该目录的杀毒/同步软件后重试；' +
+    '③ 仍不行就在「授权登录」点「清除本机登录数据」，换一个新目录重新扫码授权。';
+}
+
+// 连接后的落盘校验：目录此刻可写 + 浏览器确实把自己的 profile 写到了磁盘。
+// 刻意不导出 storageState 明文：profile 里浏览器自己的 Cookies 库受 DPAPI 保护，
+// 再写一份可复制的明文登录态等于把保护降级；这里只验证「写得进去」这一事实。
+export async function verifyProfilePersisted(dir) {
+  const probe = await probeProfileWritable(dir);
+  if (!probe.ok) return { persisted: false, dir, reason: '目录不可写（' + probe.reason + '）' };
+  const fs = fsPromises();
+  const missing = [];
+  for (const m of PROFILE_MARKERS) {
+    try { await fs.access(path.join(dir, m)); } catch { missing.push(m); }
+  }
+  if (missing.length) {
+    return { persisted: false, dir, reason: '浏览器未把 profile 写到本机（缺少 ' + missing.join('、') + '）' };
+  }
+  return { persisted: true, dir, reason: null };
+}
+
 // 会话能否复用：上下文、页面、headless 三者任一不满足都必须重建。
 // 抽成纯函数，回归可直接核对判定（不需要真的拉起浏览器进程）。
 export function sessionNeedsRebuild(existing, headless) {
@@ -74,11 +132,13 @@ export function sessionNeedsRebuild(existing, headless) {
 }
 
 export class BrowserRuntime {
-  constructor({ dataDir, logger, executablePath } = {}) {
+  // browser 只是依赖缝：生产恒为真实 playwright-core，回归可注入替身验证「探针失败时根本不启动浏览器」。
+  constructor({ dataDir, logger, executablePath, browser } = {}) {
     if (!dataDir) throw new Error('dataDir 缺失');
     this.dataDir = dataDir;
     this.logger = logger || { info(){}, warn(){}, error(){} };
     this.executablePath = executablePath || null;
+    this.browser = browser || chromium;
     this.contexts = new Map(); // accountId -> { context, page, userDataDir, headless, sessionId }
     this.launchFlights = new Map(); // accountId -> 启动中的 Promise（单飞，防并发双窗口）
     this.sessionSeq = 0;
@@ -185,9 +245,16 @@ export class BrowserRuntime {
     if (!exe) return fail(new Error('未找到本机 Chromium/Chrome/Edge，请先安装浏览器'));
     await this.migrateLegacyDir(accountId);
     const dir = this.userDataDir(accountId);
+    // 启动前写探针：目录不可写时 Playwright 会把权限问题报成「profile 已被另一个实例占用」，
+    // 这里先在真实写入上失败，直接给出目录路径与可执行处置，绝不拉起浏览器。
+    const probe = await probeProfileWritable(dir);
+    if (!probe.ok) {
+      this.logger.error('登录态目录不可写：' + accountId + '（' + probe.reason + '）');
+      return fail(Object.assign(new Error(profileWriteErrorText(dir, probe.reason)), { code: PROFILE_NOT_WRITABLE, dir }));
+    }
     let context = null;
     try {
-      context = await chromium.launchPersistentContext(dir, {
+      context = await this.browser.launchPersistentContext(dir, {
         executablePath: exe,
         headless,
         args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
@@ -200,6 +267,11 @@ export class BrowserRuntime {
       }
       const page = context.pages()[0] || await context.newPage();
       const session = { context, page, userDataDir: dir, accountId, headless, sessionId: ++this.sessionSeq };
+      // 落盘回执：目录此刻可写 + 浏览器确实把自己的 profile 写到了磁盘（取证：启动瞬间即存在）。
+      session.persistence = await verifyProfilePersisted(dir);
+      if (!session.persistence.persisted) {
+        this.logger.warn('登录态未能确认落盘：' + accountId + '（' + session.persistence.reason + '）');
+      }
       context.on('close', () => {
         const cur = this.contexts.get(accountId);
         if (cur && cur.sessionId === session.sessionId) this.contexts.delete(accountId);
@@ -230,6 +302,11 @@ export class BrowserRuntime {
   }
   // 当前持有浏览器上下文的账号列表（供失败路径与断开时全量回收）
   listSessions() { return [...this.contexts.keys()]; }
+  // 该会话的落盘回执（connect/authorize 把它透传给客户端）；会话不在或未经校验返回 null
+  persistenceOf(accountId) {
+    const s = this.contexts.get(accountId);
+    return s && s.persistence ? s.persistence : null;
+  }
   // 断开：关闭该账号浏览器上下文（登录态保留在 userDataDir 磁盘）
   async closeSession(accountId) {
     const s = this.contexts.get(accountId);
