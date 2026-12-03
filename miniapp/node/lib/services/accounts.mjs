@@ -165,8 +165,9 @@ const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: 
 
   // 落盘回执：把 runtime 的落盘校验结果摊平成四个字段给客户端。
   // 未知（没有会话记录）时不谎报成功——客户端只会因此多一句提示，不会误以为已保存。
-  function persistReceipt(key) {
-    const p = this.runtime.persistenceOf(key) || { persisted: false, reason: '未执行落盘校验' };
+  // override：授权路径传入「登录之后」才做的落盘复检结果，绝不回落到启动瞬间的旧事实
+  function persistReceipt(key, override) {
+    const p = override || this.runtime.persistenceOf(key) || { persisted: false, reason: '未执行落盘校验' };
     return {
       persisted: p.persisted === true,
       persistReason: p.persisted === true ? null : (p.reason || '未知原因'),
@@ -477,8 +478,10 @@ const TASK_LABELS = { popup: '商品讲解', comment: '自动发言', listener: 
       this.setConnectState(key, 'disconnected');
       await this.publish();
       this.emit('auth', { identity, accountId, status: 'authorized', label: def.label, name: acc.name });
-      // 授权正是写 cookie 的时刻：这里没落盘，重启后就必须重新扫码，不能让用户事后才发现
-      return ok({ identity, accountId, name: acc.name, authorizeUrl: def.authorizeUrl, ...this.persistReceipt(key) });
+      // 授权正是写 cookie 的时刻：回执必须在「登录之后」重算——启动瞬间的目录可写不代表这次 cookie 落盘。
+      // 复检会关闭会话再用同一目录重开读回 cookie（唯一能强制 flush 的时点），窗口会闪一下。
+      const persist = await this.runtime.verifyAuthorizationPersisted(key);
+      return ok({ identity, accountId, name: acc.name, authorizeUrl: def.authorizeUrl, ...this.persistReceipt(key, persist) });
     } finally {
       this.authControllers.delete(key);
     }

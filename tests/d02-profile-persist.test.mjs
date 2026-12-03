@@ -46,6 +46,30 @@ const fakeBrowser = (calls, mark) => ({
   launchPersistentContext: async (dir) => { calls.push(dir); return fakeContext(dir, mark); },
 });
 
+// 授权链替身：每次 launch 都真实建目录并写 profile 标记（模拟 Chrome 启动自写 profile），
+// cookies() 返回「磁盘上能读到的 cookie」——用来验证授权后复检确实靠关闭+重开读盘，而不是读内存。
+const authBrowser = (calls, disk) => ({
+  launchPersistentContext: async (dir) => {
+    calls.launch++;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Local State'), '{}');
+    fs.mkdirSync(path.join(dir, 'Default'), { recursive: true });
+    const page = fakePage();
+    // 复刻真实 Playwright：context 关闭后 cookies() 抛错（否则「读内存」会被误当成「读到磁盘」）
+    let closed = false;
+    return {
+      isClosed: () => closed,
+      on() {},
+      async close() { closed = true; calls.close++; },
+      pages: () => [page],
+      async newPage() { return page; },
+      cookies: async () => {
+        if (closed) throw new Error('Target page, context or browser has been closed');
+        return disk.cookies.slice();
+      },
+    };
+  },
+});
 try {
   // ===== 1. 真实文件系统：可写目录 → 探针通过 =====
   {
@@ -169,6 +193,8 @@ try {
       d.runtime.contexts.set(sk, { page, context: { isClosed: () => false, on() {}, async close() {} }, headless: false, sessionId: 1, persistence: { persisted: false, dir, reason: '磁盘已满' } });
       return ok({ page });
     };
+    // 授权回执现在取自「登录后复检」的返回值；这里固定复检结果为未落盘，验证回执透传
+    d.runtime.verifyAuthorizationPersisted = async () => ({ persisted: false, dir, reason: '磁盘已满', cookies: 0 });
     const r = await d.authorize('talent', 'acc3');
     check('10.1 授权成功', r.ok === true, r.error && r.error.message);
     check('10.2 authorize 回 persisted:false', r.ok && r.value.persisted === false, r.value && r.value.persisted);
@@ -187,6 +213,57 @@ try {
     check('11.2 错误码透传 PROFILE_NOT_WRITABLE', r.error && r.error.code === PROFILE_NOT_WRITABLE, r.error && r.error.code);
     await d.dispose();
   }
+  // ===== 12. authorize：登录后没落盘 → persisted:false（回执来自关闭后重开的读回，不是启动时的事实）=====
+  {
+    const dataDir = await tmpDir('auth-not-flushed');
+    const calls = { launch: 0, close: 0 };
+    const disk = { cookies: [] };
+    const d = new DouyinDomain({ dataDir, logger: noopLogger, emit() {}, deps: {
+      platform: 'win32', getAccountName: async () => ok('acc'),
+      login: async () => { disk.cookies = []; return ok({ page: fakePage() }); } } });
+    await d.init();
+    d.runtime = new BrowserRuntime({ dataDir, logger: noopLogger, executablePath: process.execPath, browser: authBrowser(calls, disk) });
+    const r = await d.authorize('talent', 'acc5');
+    check('12.1 授权本身成功', r.ok === true, r.error && r.error.message);
+    check('12.2 登录后没读回 cookie → persisted:false', r.ok && r.value.persisted === false, r.value);
+    check('12.3 原因指向没读回授权 cookie', r.ok && /没有读回授权 cookie/.test(String(r.value.persistReason)), r.value && r.value.persistReason);
+    check('12.4 复检确实关闭并重开过（launch 2 / close 1）', calls.launch === 2 && calls.close === 1, calls);
+    await d.dispose();
+  }
+
+  // ===== 13. authorize：登录后 cookie 真的在磁盘 → persisted:true，且来自重开读回 =====
+  {
+    const dataDir = await tmpDir('auth-flushed');
+    const calls = { launch: 0, close: 0 };
+    const disk = { cookies: [] };
+    const d = new DouyinDomain({ dataDir, logger: noopLogger, emit() {}, deps: {
+      platform: 'win32', getAccountName: async () => ok('acc'),
+      login: async () => { disk.cookies = [{ name: 'sessionid', value: 'fake', domain: '.jinritemai.com' }]; return ok({ page: fakePage() }); } } });
+    await d.init();
+    d.runtime = new BrowserRuntime({ dataDir, logger: noopLogger, executablePath: process.execPath, browser: authBrowser(calls, disk) });
+    const r = await d.authorize('talent', 'acc7');
+    check('13.1 授权成功', r.ok === true, r.error && r.error.message);
+    check('13.2 persisted:true', r.ok && r.value.persisted === true, r.value);
+    check('13.3 回执来自登录后的重开读回（launch 2 / close 1）', calls.launch === 2 && calls.close === 1, calls);
+    check('13.4 回执带 profile 目录', r.ok && r.value.persistDir === d.runtime.userDataDir('talent::acc7'), r.value && r.value.persistDir);
+    await d.dispose();
+  }
+
+  // ===== 14. 探针放行但 launch 抛 ProcessSingleton → 错误含目录与处置，并保留原文 =====
+  {
+    const dataDir = await tmpDir('boot-fail');
+    const boom = new Error('Failed to create a ProcessSingleton for your profile directory. This usually means that the profile is already in use by another instance of Chromium.');
+    const rt = new BrowserRuntime({ dataDir, logger: noopLogger, executablePath: process.execPath,
+      browser: { launchPersistentContext: async () => { throw boom; } } });
+    const r = await rt.getSession('talent::acc6', { headless: true });
+    const msg = String(r.error && r.error.message);
+    check('14.1 探针放行但 launch 失败 → 返回失败', r.ok === false, r && r.ok);
+    check('14.2 保留原始错误原文', msg.indexOf('ProcessSingleton') >= 0, msg);
+    check('14.3 带登录态目录路径', msg.indexOf(rt.userDataDir('talent::acc6')) >= 0, msg);
+    check('14.4 带可执行处置', msg.indexOf('处理：') >= 0 && msg.indexOf('写权限') >= 0, msg);
+    check('14.5 失败后不留下会话', rt.listSessions().length === 0, rt.listSessions());
+  }
+
   // ===== 9. 客户端提示必须真的进到浏览器拿到的产物里 =====
   {
     const src = loadClientSource(path.join(ROOT, 'miniapp/client'));

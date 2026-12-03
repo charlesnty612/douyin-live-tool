@@ -78,6 +78,9 @@ const PROBE_PREFIX = '.miniapp-write-probe-';
 const PROBE_PAYLOAD = 'persist-probe';
 // 浏览器启动后必然写下的自有文件：缺了说明 profile 没真正落到本机磁盘。
 const PROFILE_MARKERS = ['Local State', 'Default'];
+// 授权 cookie 的平台域：达人走 buyin.jinritemai.com、商家走 fxg.jinritemai.com（同属 jinritemai.com），
+// SSO 凭证另有 .douyin.com。只认这些域，避免把无关站点的 cookie 当成「登录态已落盘」的证据。
+const AUTH_COOKIE_DOMAIN_SUFFIXES = ['jinritemai.com', 'douyin.com'];
 
 // 真实写入探针：建目录 → 写 → 读回比对 → 删。只认文件系统事实，不看属性位/权限位。
 export async function probeProfileWritable(dir) {
@@ -282,7 +285,18 @@ export class BrowserRuntime {
     } catch (e) {
       // 启动链路任一步失败（含 newPage）都要关掉刚拉起的上下文，不留孤儿进程。
       if (context) { try { await context.close(); } catch {} }
-      return fail(new Error(`浏览器启动失败：${e.message}`));
+      // 探针放行但 launch 仍失败：实测（提权环境下 deny ACE 会被 node 绕过）会在这里拿到
+      // ProcessSingleton「profile 已被另一个实例占用」——用户据此只会去关浏览器，修不好。
+      // 保留原始错误，同时补上目录与「按占用/权限排查」的处置。
+      const bootErr = new Error(
+        `浏览器启动失败：${e.message}` +
+        '\n登录态目录：' + dir +
+        '\n处理：① 关闭仍占用该目录的浏览器窗口、同步盘或杀毒软件后重试；' +
+        '② 确认该目录及上级 browser-profiles 的写权限属于当前用户；' +
+        '③ 仍不行在「授权登录」点「清除本机登录数据」，换新目录重新授权。',
+      );
+      bootErr.cause = e;
+      return fail(bootErr);
     }
   }
   // 账号作用域新页：等价于 BrowserSession.newTab，杜绝共享 context 串号
@@ -306,6 +320,48 @@ export class BrowserRuntime {
   persistenceOf(accountId) {
     const s = this.contexts.get(accountId);
     return s && s.persistence ? s.persistence : null;
+  }
+  // 授权完成后的落盘复检（D-02 返工）：启动瞬间的「目录可写 + profile 已创建」不能代表
+  // 这次登录的 cookie 已写进磁盘——磁盘写满、Cookies 库被杀软/同步盘锁住、进程在 flush 前被结束，
+  // 这三种都会让启动时的回执说谎。唯一不依赖浏览器内部格式的硬验证是：关闭会话（Chrome 只在关闭时
+  // 把 Cookies 库落盘）→ 用同一 userDataDir 重开 → 读回 cookie。
+  // 读得回来 = 重启后可复用登录态；读不回来 = 重启后必然要求重扫，必须如实报 persisted:false。
+  // 代价：授权成功后窗口会关闭再打开一次（约 1–3 秒）。
+  async verifyAuthorizationPersisted(accountId, { headless = false } = {}) {
+    const before = this.contexts.get(accountId);
+    if (!before) {
+      return { persisted: false, dir: null, cookies: 0, reason: '没有可复检的会话（可能在扫码过程中被关闭）' };
+    }
+    const dir = before.userDataDir;
+    // 1) 关闭：这是 Chrome 把 Cookies 库写盘的时刻
+    try { await before.context.close(); }
+    catch (e) { this.logger.warn('复检前关闭会话失败：' + (e && e.message ? e.message : String(e))); }
+    this.contexts.delete(accountId);
+    // 2) 用同一目录重开：读到的 cookie 只能来自磁盘
+    const re = await this.getSession(accountId, { headless });
+    if (!isOk(re)) {
+      return { persisted: false, dir, cookies: 0, reason: '复检时无法重新打开登录态目录：' + re.error.message };
+    }
+    // 3) 读回：只认平台域（buyin/fxg 同属 jinritemai.com，SSO 另有 douyin.com）
+    let all = [];
+    let readErr = null;
+    try { all = await re.value.context.cookies(); }
+    catch (e) { readErr = e && e.message ? e.message : String(e); }
+    const matched = (Array.isArray(all) ? all : []).filter((c) => {
+      const host = String(c && c.domain ? c.domain : '').replace(/^\./, '').toLowerCase();
+      return AUTH_COOKIE_DOMAIN_SUFFIXES.some((s) => host === s || host.endsWith('.' + s));
+    });
+    const result = matched.length
+      ? { persisted: true, dir, cookies: matched.length, reason: null }
+      : {
+        persisted: false, dir, cookies: 0,
+        reason: readErr
+          ? '复检读回 cookie 失败：' + readErr
+          : '关闭并重开登录态目录后没有读回授权 cookie（登录态可能没写入磁盘）',
+      };
+    // 覆盖启动瞬间算出的旧回执：persistenceOf 之后只反映这次复检的事实
+    re.value.persistence = result;
+    return result;
   }
   // 断开：关闭该账号浏览器上下文（登录态保留在 userDataDir 磁盘）
   async closeSession(accountId) {
