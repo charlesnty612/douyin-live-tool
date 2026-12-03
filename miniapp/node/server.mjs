@@ -141,7 +141,7 @@ export async function start(context) {
   // server 与 tests/_client-source.mjs 共读同一份清单，消除两处顺序表漂移。
   // 对浏览器 URL（/app.js）与行为零变更；登记守卫见 tests/client-parts.test.mjs。
   const CLIENT_PARTS = JSON.parse(await readFile(join(context.pluginRoot, 'miniapp/client/parts.json'), 'utf8'));
-  const clientJs = (await Promise.all(CLIENT_PARTS.map(f => readFile(join(context.pluginRoot, 'miniapp/client', f))))).join('');
+  const clientJs = (await Promise.all(CLIENT_PARTS.map(f => readFile(join(context.pluginRoot, 'miniapp/client', f), 'utf8')))).join('\n');
   const clientCss = await readFile(join(context.pluginRoot, 'miniapp/client/app.css'));
 
   async function handle(req, res) {
