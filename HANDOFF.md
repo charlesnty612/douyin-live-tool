@@ -82,3 +82,38 @@ domain.mjs 257 行，剩余为：`constructor`（装配依赖/状态/装 8 个�
 
 ## 后续步骤
 无。domain.mjs 257 行（目标 ≤600 已达标）；待 Bunny 验收。
+
+
+## 配置备份：可持久化字段清单（导出白名单口径）
+
+口径：只备份配置；不备份 cookie / 登录态 / 令牌 / 账号凭据 / 本机路径 / 运行态（绑定、任务、日志）。
+机器可读的分类表在 `miniapp/node/lib/config-backup.mjs`（`CONFIG_FIELDS` / `STATE_SECTIONS`），下表是它的人类可读版。
+白名单完整性由 `tests/config-backup.test.mjs` 看守：新增字段漏归类会变红，不会静默带出。
+
+| 持久化位置 | 字段 | 归类 | 导出 | 理由 |
+|---|---|---|---|---|
+| state.configs.ai | autoSend、model、prompt、triggerKeywords、excludeKeywords、keywordReply、perMinute、maxConcurrent | 用户偏好 | 是 | 回复策略与关键词固定话术，属于用户配置 |
+| state.configs.ai | enabled | 运行态 | 否 | AI 是否在运行；导出等于把上次开关当配置，导入等于绕过启停授权 |
+| state.configs.ai | bind | 运行态 | 否 | 绑定的中控台会话，换机/换号后失效 |
+| state.configs.ai | sessionId | 运行态 | 否 | AI 生成会话 id，仅内存，不落 state |
+| configs['身份::账号'].popup | loopMode、displayMs、gapMs | 用户偏好 | 是 | 讲解参数 |
+| configs['身份::账号'].popup | goodsItems、goodsSequences | 场次数据 | 否 | 商品 ID/名称与序号，只对同一场直播有效 |
+| configs['身份::账号'].comment | messages（含 pinTop）、random、extraSpaces、scheduler.interval | 用户偏好 | 是 | 话术库与节奏 |
+| configs['身份::账号'].comment | unlimitedLength | 内部开关 | 否 | 界面不提供的调试口，不进备份 |
+| configs['身份::账号'].autoStart | enabled、autoMessage、autoPopup、autoReply、replySource | 用户偏好 | 是 | 保存的编排意图（不是运行中的任务状态） |
+| state.accounts[] | id、identity、platform、name | 账号标识 | 否 | 平台账号 ID + 主播/店铺名；不是凭据，但属于账号信息，且导入会造出没有登录态的账号记录。配置键本身已带 identity::accountId，不靠它也能恢复配置 |
+| state.runtime | connected、authorized、identity、accountId、accountName、tasks、live、irreversible、lastError 等 | 运行态 | 否 | 连接/任务/不可逆标记/日志 |
+| state.listenerState | recent、partitions | 运行态（评论流） | 否 | 含观众昵称与评论内容 |
+| 浏览器 userDataDir | cookie / 登录态 | 凭据 | 否 | 存在浏览器分区，不在 state.json；备份不读取也不写入 |
+| 内存 | 红包预览 token、AI sessionId、连接/授权 token | 凭据/运行态 | 否 | 一次性、不可跨会话复用 |
+| localStorage | dylt.tab | 视图偏好 | 否 | 不在服务端 state.json，不属于配置备份范围 |
+
+当前 state.json 里没有凭据字段；分类表保留 credential 一类，并让测试断言导出中零凭据键，防止以后有人把 token 写进配置。
+
+实现落点：`lib/config-backup.mjs`（白名单/版本/校验单一事实源）、`services/lifecycle.mjs`（导出、导入与原子应用；与 saveConfig 同属配置落盘职责）、`server.mjs`（/api/config/export、/api/config/import）、`client/views/auth.mjs` + `client/index.html`（设置区入口、下载、预览确认）。结构基线未动：domain.mjs 257 行、STRUCTURE 22/22。
+
+## 本批记录：配置备份导入导出
+- `lib/config-backup.mjs`：schemaVersion=1 单点定义；分类表覆盖每个可持久化字段；导出只取 preference；导入整体校验、字段级错误、未知字段/运行态字段忽略并提示；复用 normalizeKeywordReply / normalizeModelSelection / prepareMessages。
+- `services/lifecycle.mjs`：导出只读；导入先整包校验再一次性应用，落盘失败回滚内存；有运行中任务时拒绝导入；支持 dryRun 预览（将覆盖的作用域、字段数、话术条数）。
+- 前端：工作台「打开中控台」面板增设配置备份卡片，导出触发 JSON 下载，导入选文件后先显示将覆盖内容，确认后才应用。既有 7 个入口与结构断言未改。
+- 测试：新增 `tests/config-backup.test.mjs`，覆盖白名单完整性、凭据零导出、信封、往返、版本不匹配、未知字段、原子导入、校验复用、运行中拒绝、空配置、dryRun、HTTP 路由与页面接线。

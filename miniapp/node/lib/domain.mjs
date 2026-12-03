@@ -112,7 +112,7 @@ export class DouyinDomain {
     installAiService(this); // 第四步纯搬迁：ai 方法体已移到 services/ai.mjs
     installCommentService(this); // 第五步纯搬迁：comment/listener 方法体已移到 services/comment.mjs
     installObstacleService(this); // 第六步纯搬迁：obstacle 方法体已移到 services/obstacle.mjs
-    installLifecycleService(this); // 第六步纯搬迁：stop/cleanup 方法体已移到 services/lifecycle.mjs
+    installLifecycleService(this); // 第六步纯搬迁：stop/cleanup/配置落盘（含配置备份）方法体已移到 services/lifecycle.mjs
   }
 
   // 顶层与元素级形状校验：磁盘内容不可信（手改、截断、旧版本），
