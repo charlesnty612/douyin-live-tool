@@ -88,7 +88,7 @@ export class DouyinDomain {
     this.authControllers = new Map(); // key: identity::accountId -> AbortController
     this.liveWatchers = new Map();    // key: identity::accountId -> LiveStatusWatcher（每会话一个）
     this.liveTransitions = new Map(); // 开播边沿去重表
-    this.autoStartConfigEpoch = 0; // autoStart 关→开的用户动作代次：主动求值去重用（P1-6）
+    this.autoStartConfigEpoch = 0; // autoStart 关→开的用户动作代次：主动求值去重用
     this.liveLastActions = new Map(); // 最近一次自动启停动作（供界面回放）
     this.pendingRedPacket = new Map();// token -> 预览快照（一次性、不可跨身份复用）
     this.obstacleGuards = new Map();  // sessionKey -> 遮挡守卫（有任务时轮询；页面替换定向重建）

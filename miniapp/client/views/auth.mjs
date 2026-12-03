@@ -50,7 +50,7 @@
     el.textContent = parts.join(' ');
   }
   // 两条账号记录必须同时可见：同一 accountId 在达人/商家下是两条独立记录。
-  // P0-13：渲染为可点击项——「全部断开」后 activeIdentity 为空，用户点已授权账号
+  // 渲染为可点击项——「全部断开」后 activeIdentity 为空，用户点已授权账号
   // 即可恢复活动身份/账号（复用本地登录态），再点「连接中控台」，无需重新扫码。
   function renderAccounts(snap) {
     const el = $('auth-accounts');
