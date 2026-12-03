@@ -63,7 +63,7 @@ const withTimeout = (promise, ms) => new Promise((resolve) => {
   Promise.resolve(promise).then(() => done(true), () => done(false));
 });
 
-// ===== 登录态落盘自检（D-02）=====
+// ===== 登录态落盘自检 =====
 // 取证（2026-12-03，真实 Chrome + launchPersistentContext，目录用 icacls 拒绝写）：
 //   ① 目录不可写 → launch 阶段直接抛错，文案是
 //      "Failed to create a ProcessSingleton for your profile directory. This usually means that
@@ -321,7 +321,7 @@ export class BrowserRuntime {
     const s = this.contexts.get(accountId);
     return s && s.persistence ? s.persistence : null;
   }
-  // 授权完成后的落盘复检（D-02 返工）：启动瞬间的「目录可写 + profile 已创建」不能代表
+  // 授权完成后的落盘复检：启动瞬间的「目录可写 + profile 已创建」不能代表
   // 这次登录的 cookie 已写进磁盘——磁盘写满、Cookies 库被杀软/同步盘锁住、进程在 flush 前被结束，
   // 这三种都会让启动时的回执说谎。唯一不依赖浏览器内部格式的硬验证是：关闭会话（Chrome 只在关闭时
   // 把 Cookies 库落盘）→ 用同一 userDataDir 重开 → 读回 cookie。
