@@ -117,3 +117,22 @@ domain.mjs 257 行，剩余为：`constructor`（装配依赖/状态/装 8 个�
 - `services/lifecycle.mjs`：导出只读；导入先整包校验再一次性应用，落盘失败回滚内存；有运行中任务时拒绝导入；支持 dryRun 预览（将覆盖的作用域、字段数、话术条数）。
 - 前端：工作台「打开中控台」面板增设配置备份卡片，导出触发 JSON 下载，导入选文件后先显示将覆盖内容，确认后才应用。既有 7 个入口与结构断言未改。
 - 测试：新增 `tests/config-backup.test.mjs`，覆盖白名单完整性、凭据零导出、信封、往返、版本不匹配、未知字段、原子导入、校验复用、运行中拒绝、空配置、dryRun、HTTP 路由与页面接线。
+
+
+## 本批记录：增量审查修复方案执行（分支 fix/incremental-review-2026-12-03）
+- 来源：修复方案 md（2026-12-03），基线 HEAD `1c61411`（工作树干净）。两批提交：
+  - `c2f6222` Batch 1：P1-1 授权复检改 headless 并在写回前加 `_staleForWrite(epoch)` 代次复检；browser-runtime 复检重开期间 dispose 则关池外 context 返回「运行时已释放」；P1-2 导入失败回滚 `ai.limiter` + 运行态守卫改用 `stateOf(key).watching`；P1-3 `popup.displayMs` 下限 0 → 300。
+  - `8d3fff0` Batch 2：P2-1 AI 回复 `deliver()` 加 generation 参数、stop/切号后 `SendUnconfirmed` 不回插 pending、前端文案按自动发送开关区分；P2-2 抽出 `probeFilePath(dir)`、探针文件名加随机后缀；P2-3 授权文件选择后 `cfgFile.value = ''`。
+- 方案与真实代码的两处对齐（未照抄）：方案写 `tokenEpoch`，真实变量名为 `epoch`；方案写 `domain.liveWatcher.watches`，真实是 `domain.liveWatchers`（Map），判据改用与 `stopLiveWatch` 同口径的 `stateOf(key).watching`，避免残留未探测 watcher 误拒导入。
+- 突变验证（改回缺陷版→对应测试必须红，均已恢复）：
+  - 删 accounts `_staleForWrite` → d02 `15.1/15.3` 红；
+  - 删 limiter 回滚 → config-backup `14.3` 红；
+  - 删 liveWatchers 守卫 → config-backup `15.1/15.2` 红；
+  - displayMs `min:300` 改回 `min:0` → config-backup `16.1/16.2/16.3` 红；
+  - 回退 AI generation 守卫 → ai-keyword-reply `8c.2/8c.3` 红；
+  - 去探针随机后缀 → d02 `16.1` 红；
+  - 回退 `cfgFile.value=''` → config-backup `13.9a` 红；
+  - 删 browser-runtime disposed 分支 → d02 `17.1/17.2/17.3/17.4` 红（本批补 `17.x` 用例覆盖该分支）。
+- 假绿纠正：并发探针测试最初只断言 `ok===true`+无残留，突变验证发现旧文件名并发也全绿；改为导出 `probeFilePath(dir)` 并断言连续三次路径互不相同后才真绿。
+- 全量回归：`node scripts/test-all.mjs` → FILES 40 / TOTAL 1413 / CRASH 0 / FAILSET 0 / STRUCTURE OK（22/22）。
+- 未改风险（超出方案范围，留痕不扩大）：`saveConfig` 不校验 `popup.displayMs` 下限，前端 `index.html` 虽有 `min="300"`，但 API 直调可存 1–299，此类配置导出后再导入会被 `BACKUP_INVALID` 拒绝。写侧校验属写侧职责，本批只收紧导入侧下限，未改写侧。

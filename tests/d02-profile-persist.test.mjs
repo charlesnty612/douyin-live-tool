@@ -308,6 +308,35 @@ try {
     check('16.3 并发后无临时文件残留', left.length === 0, left);
   }
 
+  // ===== 17. verifyAuthorizationPersisted：重开期间 dispose → 池外 context 被关闭，返回「运行时已释放」=====
+  // 精确命中 disposed 分支：让 getSession 在「重开 await 期间」触发 dispose，
+  // 复检必须用返回的池外 context 判 disposed，主动关掉它，绝不留孤儿浏览器。
+  {
+    const dataDir = await tmpDir('verify-disposed');
+    const disk = { cookies: [{ name: 'sessionid', value: 'fake', domain: '.jinritemai.com' }] };
+    const rt = new BrowserRuntime({ dataDir, logger: noopLogger, executablePath: process.execPath, browser: authBrowser({ launch: 0, close: 0 }, disk) });
+    const boot = await rt.getSession('talent::acc9', { headless: true });
+    check('17.0 前置：已建立可复检会话', boot.ok === true, boot.ok);
+    let reopenedClosed = false, cookiesCalled = false;
+    const reopened = {
+      context: {
+        isClosed: () => reopenedClosed,
+        on() {},
+        async close() { reopenedClosed = true; },
+        async cookies() { cookiesCalled = true; return disk.cookies.slice(); },
+      },
+      page: fakePage(),
+      userDataDir: rt.userDataDir('talent::acc9'),
+    };
+    // dispose 在「重开」期间发生：此时 before 已被复检删除，重开的 context 属于池外，dispose 关不到它
+    rt.getSession = async () => { await rt.dispose(); return ok(reopened); };
+    const v = await rt.verifyAuthorizationPersisted('talent::acc9', { headless: true });
+    check('17.1 disposed 分支返回 reason=运行时已释放', v.reason === '运行时已释放', v);
+    check('17.2 disposed 分支 persisted:false', v.persisted === false, v);
+    check('17.3 池外重开 context 被主动关闭（无孤儿）', reopenedClosed === true, { reopenedClosed });
+    check('17.4 disposed 后不再读回 cookie', cookiesCalled === false, { cookiesCalled });
+  }
+
   // ===== 9. 客户端提示必须真的进到浏览器拿到的产物里 =====
   {
     const src = loadClientSource(path.join(ROOT, 'miniapp/client'));
