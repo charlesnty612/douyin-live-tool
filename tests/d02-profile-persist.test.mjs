@@ -10,7 +10,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserRuntime, probeProfileWritable, PROFILE_NOT_WRITABLE } from '../miniapp/node/lib/browser-runtime.mjs';
+import { BrowserRuntime, probeProfileWritable, probeFilePath, PROFILE_NOT_WRITABLE } from '../miniapp/node/lib/browser-runtime.mjs';
 import { DouyinDomain } from '../miniapp/node/lib/domain.mjs';
 import { ok, fail } from '../miniapp/node/lib/result.mjs';
 import { loadClientSource } from '../miniapp/node/lib/client-source.mjs';
@@ -291,6 +291,21 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 50));
     check('15.4 断开最终清空授权状态', d.state.runtime.authorized !== true, d.state.runtime);
     await d.dispose();
+  }
+
+  // ===== 16. 并发探针：连续生成的路径互不相同，且并发写入无残留 =====
+  // 只断言 ok===true 是假绿：同毫秒同 PID 的旧文件名三次并发也会全绿。
+  // 随机后缀的唯一可测判据是「同步连续调用生成的路径互不相同」。
+  {
+    const dir = await tmpDir('probe-concurrent');
+    const paths = [probeFilePath(dir), probeFilePath(dir), probeFilePath(dir)];
+    check('16.1 连续三次探针路径互不相同', new Set(paths).size === 3, paths);
+    const rs = await Promise.all([
+      probeProfileWritable(dir), probeProfileWritable(dir), probeProfileWritable(dir),
+    ]);
+    check('16.2 三次并发探针全部成功', rs.every((r) => r.ok === true), rs);
+    const left = fs.readdirSync(dir).filter((f) => f.indexOf('.miniapp-write-probe-') === 0);
+    check('16.3 并发后无临时文件残留', left.length === 0, left);
   }
 
   // ===== 9. 客户端提示必须真的进到浏览器拿到的产物里 =====

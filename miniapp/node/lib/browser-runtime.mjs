@@ -82,10 +82,16 @@ const PROFILE_MARKERS = ['Local State', 'Default'];
 // SSO 凭证另有 .douyin.com。只认这些域，避免把无关站点的 cookie 当成「登录态已落盘」的证据。
 const AUTH_COOKIE_DOMAIN_SUFFIXES = ['jinritemai.com', 'douyin.com'];
 
+// 探针路径：带 PID + 时间 + 随机后缀，保证同目录并发调用绝不互相覆盖。
+// 单独导出是为了让「并发不撞名」可被纯函数测试守住，而不是只测最终 ok（同毫秒旧实现也会 ok）。
+export function probeFilePath(dir) {
+  return path.join(dir, PROBE_PREFIX + process.pid + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+}
+
 // 真实写入探针：建目录 → 写 → 读回比对 → 删。只认文件系统事实，不看属性位/权限位。
 export async function probeProfileWritable(dir) {
   const fs = fsPromises();
-  const file = path.join(dir, PROBE_PREFIX + process.pid + '-' + Date.now().toString(36));
+  const file = probeFilePath(dir);
   try {
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(file, PROBE_PAYLOAD, 'utf8');

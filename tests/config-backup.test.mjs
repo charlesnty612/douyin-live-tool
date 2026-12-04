@@ -538,8 +538,10 @@ function request(port, method, pathname, body) {
     check('13.8 下载内容就是服务端信封', sandbox.lastBlob && JSON.parse(sandbox.lastBlob.parts[0]).schemaVersion === BACKUP_SCHEMA_VERSION);
 
     const fileEl = getEl('cfg-import-file');
+    fileEl.value = 'C:\\fake\\backup.json'; // 先填非空值，验证 change 后立即清空（支持同路径重选）
     fileEl.files = [{ text: async () => JSON.stringify(fakeBackup) }];
     for (const fn of (fileEl.listeners.change || [])) await fn();
+    check('13.9a 选文件后立即清空 value（支持同路径重选）', fileEl.value === '', fileEl.value);
     const importCalls = calls.filter((c) => c.url === '/api/config/import');
     check('13.9 选文件后先发 dryRun 预览', importCalls.length === 1 && importCalls[0].body.dryRun === true, importCalls.map((c) => c.body?.dryRun));
     check('13.10 预览展示将覆盖的内容', getEl('cfg-import-preview').children.some((c) => String(c.textContent).includes('将覆盖')), getEl('cfg-import-preview').children.map((c) => c.textContent));
@@ -549,6 +551,19 @@ function request(port, method, pathname, body) {
     const after = calls.filter((c) => c.url === '/api/config/import');
     check('13.12 确认后才应用', after.length === 2 && after[1].body.dryRun === false, after.map((c) => c.body?.dryRun));
     check('13.13 应用后确认按钮复位', getEl('btn-cfg-import-apply').disabled === true);
+
+    // 校验失败路径：先填 value → 令 dryRun 返回失败 → 触发 change → 断言 value 已清空且确认按钮禁用
+    const realFetch = sandbox.fetch;
+    sandbox.fetch = async () => ({ ok: true, status: 400, text: async () => JSON.stringify({ ok: false, error: '备份校验未通过' }) });
+    try {
+      fileEl.value = 'C:\\fake\\bad-backup.json';
+      fileEl.files = [{ text: async () => '{"schemaVersion":99}' }];
+      for (const fn of (fileEl.listeners.change || [])) await fn();
+      check('13.14 校验失败后 value 仍已清空（支持同路径重选）', fileEl.value === '', fileEl.value);
+      check('13.15 校验失败后确认按钮保持禁用', getEl('btn-cfg-import-apply').disabled === true);
+    } finally {
+      sandbox.fetch = realFetch;
+    }
   }
 }
 

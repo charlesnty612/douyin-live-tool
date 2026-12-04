@@ -223,6 +223,19 @@ const startWith = (engine, cfg) => {
   eq('8.6 未确认进入待人工核查', e2.snapshot().pending.length, 1);
   check('8.7 待核查条目带 unconfirmed 标记', e2.snapshot().pending[0]?.unconfirmed === true, e2.snapshot().pending[0]);
   eq('8.8 未确认不计入已发送', e2.snapshot().stats.sent, 0);
+
+  // 8c 发送期间 stop()：代次已变，SendUnconfirmed 的候选不得回插 pending（防止污染新会话）
+  let stoppedEngine = null;
+  const { engine: e3, sends: s3 } = makeEngine({
+    send: async () => { stoppedEngine.stop(); return fail(SendUnconfirmed()); },
+  });
+  stoppedEngine = e3;
+  startWith(e3, { keywordReply: [{ keyword: '价格', text: '固定话术', enabled: true }] });
+  await e3.onComment({ content: '价格', nick_name: '丑' });
+  eq('8c.1 仍只发送一次', s3.length, 1);
+  eq('8c.2 stop 后 SendUnconfirmed 不进 pending', e3.snapshot().pending.length, 0);
+  eq('8c.3 pendingConfirm 计数未增加', e3.snapshot().stats.pendingConfirm, 0);
+  eq('8c.4 failed 仍如实计数', e3.snapshot().stats.failed, 1);
 }
 
 // ===== 9) 持久化往返：configs.ai.keywordReply 随现有读写一起走 =====
