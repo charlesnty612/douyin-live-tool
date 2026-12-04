@@ -552,6 +552,60 @@ function request(port, method, pathname, body) {
   }
 }
 
+// ===== 14) 导入失败原子回滚：ai.config 与 ai.limiter 都恢复为导入前实例 =====
+{
+  const { d } = await makeDomain('rollback-limiter');
+  await seedDomain(d);
+  const b = d.configBackupExport('talent').value;
+  // 先把配置改坏（perMinute 变化会重建 limiter），记录导入前状态
+  await d.aiSetConfig({ prompt: '坏提示词', perMinute: 15 });
+  const aiBefore = { ...d.ai.config };
+  const limiterBefore = d.ai.limiter;
+  const realPersistAi = d.persistAi.bind(d);
+  d.persistAi = async () => { throw new Error('磁盘写入失败'); };
+  const r = await d.configBackupImport('talent', b);
+  check('14.1 写盘抛错 → BACKUP_APPLY_FAILED', !r.ok && r.error?.code === 'BACKUP_APPLY_FAILED', r.error?.message);
+  check('14.2 ai.config 完整回滚', JSON.stringify(d.ai.config) === JSON.stringify(aiBefore), d.ai.config);
+  check('14.3 ai.limiter 恢复为导入前实例', d.ai.limiter === limiterBefore, { before: limiterBefore, after: d.ai.limiter });
+  d.persistAi = realPersistAi;
+  await d.runtime.dispose();
+}
+
+// ===== 15) 开播探测守卫：正在探测时拒绝导入；未在探测的残留 watcher 不误拒 =====
+{
+  const { d } = await makeDomain('live-guard');
+  await seedDomain(d);
+  const b = d.configBackupExport('talent').value;
+  const key = d.liveKeyOf('talent', 's1');
+  d.liveWatchers.set(key, { stateOf: (k) => ({ watching: k === key }) });
+  const r = await d.configBackupImport('talent', b);
+  check('15.1 探测中导入被拒（TASK_RUNNING）', !r.ok && r.error?.code === 'TASK_RUNNING', r.error?.message);
+  check('15.2 提示含「开播探测」', String(r.error?.message).includes('开播探测'), r.error?.message);
+  d.liveWatchers.set(key, { stateOf: () => ({ watching: false }) });
+  const r2 = await d.configBackupImport('talent', b);
+  check('15.3 未在探测的残留 watcher 不误拒', r2.ok === true, r2.error?.message);
+  await d.runtime.dispose();
+}
+
+// ===== 16) displayMs 下限收紧到 300：0/299 被拒，300 通过 =====
+{
+  const { d } = await makeDomain('display-min');
+  await seedDomain(d);
+  const b = d.configBackupExport('talent').value;
+  const bad = JSON.parse(JSON.stringify(b));
+  bad.data.configs['talent::s1'].popup.displayMs = 0;
+  const r0 = await d.configBackupImport('talent', bad);
+  check('16.1 displayMs:0 → BACKUP_INVALID', !r0.ok && r0.error?.code === 'BACKUP_INVALID', r0.error?.message);
+  check('16.2 提示给出 300–3600000 范围', /300/.test(String(r0.error?.message)) && /3600000/.test(String(r0.error?.message)), r0.error?.message);
+  bad.data.configs['talent::s1'].popup.displayMs = 299;
+  const r299 = await d.configBackupImport('talent', bad);
+  check('16.3 displayMs:299 → BACKUP_INVALID', !r299.ok && r299.error?.code === 'BACKUP_INVALID', r299.error?.message);
+  bad.data.configs['talent::s1'].popup.displayMs = 300;
+  const r300 = await d.configBackupImport('talent', bad);
+  check('16.4 displayMs:300 通过', r300.ok === true, r300.error?.message);
+  await d.runtime.dispose();
+}
+
 for (const dir of tmpDirs) { try { await fs.rm(dir, { recursive: true, force: true }); } catch {} }
 
 console.log('SUMMARY ' + pass + ' passed, ' + fails.length + ' failed');

@@ -264,6 +264,35 @@ try {
     check('14.5 失败后不留下会话', rt.listSessions().length === 0, rt.listSessions());
   }
 
+  // ===== 15. authorize：复检期间发生断开 → ABORTED，不回写、无残留会话 =====
+  {
+    const dataDir = await tmpDir('auth-race');
+    const calls = { launch: 0, close: 0 };
+    const disk = { cookies: [{ name: 'sessionid', value: 'fake', domain: '.jinritemai.com' }] };
+    const d = new DouyinDomain({ dataDir, logger: noopLogger, emit() {}, deps: {
+      platform: 'win32', getAccountName: async () => ok('acc'),
+      login: async () => ok({ page: fakePage() }) } });
+    await d.init();
+    const rt = new BrowserRuntime({ dataDir, logger: noopLogger, executablePath: process.execPath, browser: authBrowser(calls, disk) });
+    d.runtime = rt;
+    let verifyArgs = null;
+    const realVerify = rt.verifyAuthorizationPersisted.bind(rt);
+    rt.verifyAuthorizationPersisted = async (...args) => {
+      verifyArgs = args;
+      // 不 await：disconnect 会等 authorize 退出，await 会互相等待；触发代次作废即可
+      void d.disconnect();
+      return realVerify(...args);
+    };
+    const r = await d.authorize('talent', 'acc8');
+    check('15.1 复检期间断开 → ABORTED', !r.ok && r.error?.code === 'ABORTED', r);
+    check('15.2 复检传参含 headless:true', verifyArgs && verifyArgs[1] && verifyArgs[1].headless === true, verifyArgs);
+    check('15.3 断开后无残留会话', rt.listSessions().length === 0, rt.listSessions());
+    // disconnect 是 fire-and-forget（等 authorize 退出后才继续清状态），给它一个短暂窗口跑完
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    check('15.4 断开最终清空授权状态', d.state.runtime.authorized !== true, d.state.runtime);
+    await d.dispose();
+  }
+
   // ===== 9. 客户端提示必须真的进到浏览器拿到的产物里 =====
   {
     const src = loadClientSource(path.join(ROOT, 'miniapp/client'));

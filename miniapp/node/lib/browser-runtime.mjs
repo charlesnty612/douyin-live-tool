@@ -342,6 +342,11 @@ export class BrowserRuntime {
     if (!isOk(re)) {
       return { persisted: false, dir, cookies: 0, reason: '复检时无法重新打开登录态目录：' + re.error.message };
     }
+    // dispose 可能在 await 重开期间发生：即使会话已建好也属于池外，必须立即关闭，绝不留下孤儿浏览器
+    if (this.disposed) {
+      try { await re.value.context.close(); } catch {}
+      return { persisted: false, dir, cookies: 0, reason: '运行时已释放' };
+    }
     // 3) 读回：只认平台域（buyin/fxg 同属 jinritemai.com，SSO 另有 douyin.com）
     let all = [];
     let readErr = null;
